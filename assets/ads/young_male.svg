@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#020617"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#0284c7"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="675" fill="url(#g)"/>
+  <polygon points="880,90 1130,320 910,590 730,360" fill="#38bdf8" opacity="0.15"/>
+  <text x="90" y="160" fill="#7dd3fc" font-family="Segoe UI, Arial, sans-serif" font-size="26" font-weight="600" letter-spacing="4">TARGET SEGMENT · YOUNG MALE (13–30)</text>
+  <text x="90" y="290" fill="#ffffff" font-family="Segoe UI, Arial, sans-serif" font-size="76" font-weight="800">Apex Pulse Pro</text>
+  <text x="90" y="370" fill="#bae6fd" font-family="Segoe UI, Arial, sans-serif" font-size="40" font-weight="400">Smart Audio, Gaming Gear &amp; Activewear</text>
+  <rect x="90" y="445" width="380" height="72" rx="36" fill="#38bdf8"/>
+  <text x="280" y="492" text-anchor="middle" fill="#082f49" font-family="Segoe UI, Arial, sans-serif" font-size="28" font-weight="800">TRY LIVE · TECH ZONE</text>
+</svg>
