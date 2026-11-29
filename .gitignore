@@ -1,0 +1,20 @@
+# Virtualenv & caches
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.superpowers/
+
+# Runtime data & downloaded model weights
+data/*.db
+data/*.db-wal
+data/*.db-shm
+models/*.pt
+models/*.pth
+models/*.onnx
+*.pt
+*.pth
+
+# OS / IDE
+.DS_Store
+Thumbs.db
