@@ -1,10 +1,8 @@
-"""Periodic batched MiVOLO v2 demographic estimation with body-only fallback."""
+"""Periodic batched MiVOLO v2 demographic estimation with quality-weighted voting and body-only fallback."""
 
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import dataclass, field
-from statistics import median
 from typing import Protocol
 
 import cv2
@@ -27,6 +25,21 @@ def age_to_bucket(age: float) -> str:
     return "senior"
 
 
+def _weighted_median(samples: list[tuple[float, float]]) -> float:
+    """Return weighted median of (value, weight) pairs."""
+    ordered = sorted(samples, key=lambda s: s[0])
+    total_w = sum(w for _, w in ordered)
+    if total_w <= 0:
+        return ordered[len(ordered) // 2][0]
+    acc = 0.0
+    half = total_w * 0.5
+    for val, w in ordered:
+        acc += w
+        if acc >= half:
+            return val
+    return ordered[-1][0]
+
+
 @dataclass(slots=True)
 class DemographicEstimate:
     age: float
@@ -38,8 +51,8 @@ class DemographicEstimate:
 
 @dataclass(slots=True)
 class _IdVoteState:
-    ages: list[float] = field(default_factory=list)
-    genders: list[str] = field(default_factory=list)
+    age_samples: list[tuple[float, float]] = field(default_factory=list)
+    gender_weights: dict[str, float] = field(default_factory=dict)
     last_infer_frame: int = -10_000
     had_face_sample: bool = False
 
@@ -85,7 +98,6 @@ class MiVOLOBackend:
             return []
 
         blank = np.zeros((64, 64, 3), dtype=np.uint8)
-        # MiVOLOImageProcessor expects OpenCV BGR arrays directly (swaps channels internally)
         bgr_bodies = list(body_crops)
         bgr_faces = [f if f is not None else blank for f in face_crops]
 
@@ -123,7 +135,7 @@ class MiVOLOBackend:
 
 
 class DemographicEstimator:
-    """Schedules periodic batched MiVOLO inference and stabilizes per-ID estimates via voting."""
+    """Schedules periodic batched MiVOLO inference and stabilizes per-ID estimates via quality-weighted voting."""
 
     def __init__(
         self,
@@ -132,6 +144,7 @@ class DemographicEstimator:
         infer_interval_frames: int = 15,
         max_samples_per_id: int = 5,
         min_crop_px: int = 24,
+        edge_margin_px: int = 4,
         backend: DemographicBackend | None = None,
     ) -> None:
         self.model_id = model_id
@@ -139,6 +152,7 @@ class DemographicEstimator:
         self.infer_interval_frames = infer_interval_frames
         self.max_samples_per_id = max_samples_per_id
         self.min_crop_px = min_crop_px
+        self.edge_margin_px = edge_margin_px
         self._backend = backend
         self._states: dict[int, _IdVoteState] = {}
 
@@ -157,6 +171,33 @@ class DemographicEstimator:
             return None
         return frame[y1:y2, x1:x2].copy()
 
+    def _compute_sample_weight(
+        self,
+        frame_shape: tuple[int, int],
+        person: TrackedPerson,
+        face_crop: np.ndarray | None,
+        body_crop: np.ndarray,
+    ) -> float:
+        h, w = frame_shape[:2]
+        m = self.edge_margin_px
+        weight = 3.0 if face_crop is not None else 1.0
+
+        bx1, by1, bx2, _ = person.body_box
+        body_truncated = bx1 <= m or by1 <= m or bx2 >= (w - m)
+        face_truncated = False
+        if person.face_box is not None:
+            fx1, fy1, fx2, fy2 = person.face_box
+            face_truncated = fx1 <= m or fy1 <= m or fx2 >= (w - m) or fy2 >= (h - m)
+
+        if body_truncated or face_truncated:
+            weight *= 0.35
+
+        ref_crop = face_crop if face_crop is not None else body_crop
+        gray = cv2.cvtColor(ref_crop, cv2.COLOR_BGR2GRAY)
+        lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        sharp_factor = max(0.4, min(1.5, lap_var / 100.0))
+        return round(weight * sharp_factor, 4)
+
     def process(
         self,
         frame: np.ndarray,
@@ -167,14 +208,15 @@ class DemographicEstimator:
         pending_faces: list[np.ndarray | None] = []
         pending_bodies: list[np.ndarray] = []
         pending_has_face: list[bool] = []
+        pending_weights: list[float] = []
 
         for person in tracks:
             st = self._states.setdefault(person.track_id, _IdVoteState())
-            if len(st.ages) >= self.max_samples_per_id:
+            if len(st.age_samples) >= self.max_samples_per_id:
                 continue
 
             has_face = person.face_box is not None
-            due_initial = len(st.ages) == 0
+            due_initial = len(st.age_samples) == 0
             due_interval = (frame_idx - st.last_infer_frame) >= self.infer_interval_frames
             due_new_face = has_face and not st.had_face_sample
 
@@ -190,19 +232,22 @@ class DemographicEstimator:
                 else None
             )
 
+            sample_w = self._compute_sample_weight(frame.shape[:2], person, face_crop, body_crop)
             pending_ids.append(person.track_id)
             pending_bodies.append(body_crop)
             pending_faces.append(face_crop)
             pending_has_face.append(face_crop is not None)
+            pending_weights.append(sample_w)
 
         if pending_ids:
             preds = self._get_backend().predict_batch(pending_faces, pending_bodies)
-            # Release temporary image crops immediately from RAM
             del pending_faces, pending_bodies
-            for tid, has_face, (age_val, gender_val) in zip(pending_ids, pending_has_face, preds):
+            for tid, has_face, sample_w, (age_val, gender_val) in zip(
+                pending_ids, pending_has_face, pending_weights, preds
+            ):
                 st = self._states[tid]
-                st.ages.append(float(age_val))
-                st.genders.append(gender_val)
+                st.age_samples.append((float(age_val), sample_w))
+                st.gender_weights[gender_val] = st.gender_weights.get(gender_val, 0.0) + sample_w
                 st.last_infer_frame = frame_idx
                 if has_face:
                     st.had_face_sample = True
@@ -210,16 +255,15 @@ class DemographicEstimator:
         estimates: dict[int, DemographicEstimate] = {}
         for person in tracks:
             st = self._states.get(person.track_id)
-            if st is None or not st.ages:
+            if st is None or not st.age_samples:
                 continue
-            med_age = float(median(st.ages))
-            counts = Counter(st.genders)
-            top_gender = counts.most_common(1)[0][0]
+            med_age = _weighted_median(st.age_samples)
+            top_gender = max(st.gender_weights.items(), key=lambda kv: kv[1])[0]
             estimates[person.track_id] = DemographicEstimate(
                 age=round(med_age, 1),
                 age_bucket=age_to_bucket(med_age),
                 gender=top_gender,
-                sample_count=len(st.ages),
+                sample_count=len(st.age_samples),
                 used_face=st.had_face_sample,
             )
         return estimates

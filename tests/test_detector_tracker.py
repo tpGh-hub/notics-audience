@@ -105,3 +105,41 @@ def test_ultralytics_backend_tracks_only_persons_and_keeps_raw_faces(monkeypatch
     p2, f2 = backend.track(frame)
     assert len(p2) == 1 and p2[0]["track_id"] == p1[0]["track_id"]
     assert len(f2) == 1
+
+
+def test_unmatched_face_rescued_with_synthetic_upper_body_and_stable_id():
+    class CloseUpBackend:
+        def __init__(self):
+            self.calls = 0
+
+        def track(self, frame):
+            self.calls += 1
+            dx = (self.calls - 1) * 5
+            return [], [((100 + dx, 30, 160 + dx, 90), 0.92)]
+
+    tracker = PersonFaceTracker(
+        weights="unused",
+        device="cpu",
+        conf_thresh=0.25,
+        rescue_unmatched_faces=True,
+        backend=CloseUpBackend(),
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    r1 = tracker.update(frame)
+    r2 = tracker.update(frame)
+
+    assert len(r1) == 1
+    assert r1[0].track_id < 0
+    assert r1[0].face_box == (100, 30, 160, 90)
+    # Synthetic upper-body box expands around and below face, clamped inside frame
+    bx1, by1, bx2, by2 = r1[0].body_box
+    assert bx1 < 100 and bx2 > 160 and by2 > 90 and by2 <= 240
+    assert len(r2) == 1
+    assert r2[0].track_id == r1[0].track_id
+
+
+def test_detector_config_default_track_buffer():
+    from src.config import DetectorConfig
+
+    cfg = DetectorConfig()
+    assert cfg.track_buffer == 60

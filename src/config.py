@@ -29,6 +29,7 @@ class DetectorConfig(BaseModel):
     device: Literal["auto", "cuda", "cpu"] = "auto"
     conf_thresh: float = Field(default=0.25, ge=0.05, le=0.95)
     tracker_cfg: str = "bytetrack.yaml"
+    track_buffer: int = Field(default=60, ge=10, le=300)
     ioa_threshold: float = Field(default=0.6, ge=0.1, le=1.0)
 
 

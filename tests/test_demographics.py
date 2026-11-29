@@ -94,3 +94,34 @@ def test_mivolo_backend_passes_bgr_crops_and_uses_gender_id2label():
     assert preds == [(29.0, "female")]
     passed_body = captured["batches"][0][0]
     assert tuple(passed_body[0, 0].tolist()) == (200, 10, 5)
+
+
+def test_quality_weighted_voting_prefers_centered_face_over_edge_truncated_body():
+    class VaryingBackend:
+        def __init__(self):
+            self.step = 0
+
+        def predict_batch(self, face_crops, body_crops):
+            self.step += 1
+            if self.step == 1:
+                return [(55.0, "male")]  # noisy truncated edge body-only
+            return [(24.0, "female")]    # clear centered face+body
+
+    est = DemographicEstimator(
+        infer_interval_frames=5,
+        max_samples_per_id=4,
+        min_crop_px=20,
+        backend=VaryingBackend(),
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    # Sample 1: truncated at top edge (y1=0), no face
+    edge_person = TrackedPerson(1, (100, 0, 180, 100), 0.85, None, None)
+    # Sample 2: centered person with face
+    centered_person = TrackedPerson(1, (100, 30, 190, 220), 0.95, (125, 40, 165, 85), 0.95)
+
+    est.process(frame, [edge_person], frame_idx=0)
+    res = est.process(frame, [centered_person], frame_idx=1)
+
+    assert res[1].gender == "female"
+    assert res[1].age == 24.0
+    assert res[1].age_bucket == "young_adult"

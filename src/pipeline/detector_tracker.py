@@ -1,4 +1,4 @@
-"""YOLOv8 person+face detection, ByteTrack tracking, and face-to-body pairing."""
+"""YOLOv8 person+face detection, ByteTrack/BoT-SORT tracking, face-to-body pairing, and close-up face rescue."""
 
 from __future__ import annotations
 
@@ -41,6 +41,31 @@ def clamp_box(box: tuple[float, float, float, float], width: int, height: int) -
     return (x1, y1, x2, y2)
 
 
+def synthesize_upper_body_box(face_box: Box, width: int, height: int) -> Box | None:
+    """Synthesize an upper-body box around a close-up face when person detection misses."""
+    fx1, fy1, fx2, fy2 = face_box
+    fw = max(1, fx2 - fx1)
+    fh = max(1, fy2 - fy1)
+    bx1 = fx1 - 0.8 * fw
+    by1 = fy1 - 0.15 * fh
+    bx2 = fx2 + 0.8 * fw
+    by2 = fy2 + 2.5 * fh
+    return clamp_box((bx1, by1, bx2, by2), width=width, height=height)
+
+
+def _box_iou(a: Box, b: Box) -> float:
+    ix1 = max(a[0], b[0])
+    iy1 = max(a[1], b[1])
+    ix2 = min(a[2], b[2])
+    iy2 = min(a[3], b[3])
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = float((ix2 - ix1) * (iy2 - iy1))
+    area_a = float(max(1, (a[2] - a[0]) * (a[3] - a[1])))
+    area_b = float(max(1, (b[2] - b[0]) * (b[3] - b[1])))
+    return inter / max(1e-6, area_a + area_b - inter)
+
+
 def _ioa_face_in_body(face_box: Box, body_box: Box) -> float:
     fx1, fy1, fx2, fy2 = face_box
     bx1, by1, bx2, by2 = body_box
@@ -55,12 +80,56 @@ def _ioa_face_in_body(face_box: Box, body_box: Box) -> float:
     return inter / face_area if face_area > 0 else 0.0
 
 
+class _FaceRescueTracker:
+    """Assigns stable negative track IDs (-1, -2, ...) to unmatched close-up faces across frames."""
+
+    def __init__(self, iou_thresh: float = 0.25, ttl_frames: int = 30) -> None:
+        self.iou_thresh = iou_thresh
+        self.ttl_frames = ttl_frames
+        self._next_id = -1
+        self._frame_num = 0
+        self._active: dict[int, tuple[Box, int]] = {}
+
+    def match(self, unmatched_faces: list[tuple[Box, float]]) -> list[tuple[int, Box, float]]:
+        self._frame_num += 1
+        assigned: list[tuple[int, Box, float]] = []
+        used_ids: set[int] = set()
+
+        for f_box, f_conf in unmatched_faces:
+            best_id = None
+            best_iou = self.iou_thresh
+            for tid, (prev_box, _) in self._active.items():
+                if tid in used_ids:
+                    continue
+                iou = _box_iou(f_box, prev_box)
+                if iou >= best_iou:
+                    best_iou = iou
+                    best_id = tid
+            if best_id is None:
+                best_id = self._next_id
+                self._next_id -= 1
+            used_ids.add(best_id)
+            self._active[best_id] = (f_box, self._frame_num)
+            assigned.append((best_id, f_box, f_conf))
+
+        stale = [
+            tid
+            for tid, (_, last_seen) in self._active.items()
+            if (self._frame_num - last_seen) > self.ttl_frames
+        ]
+        for tid in stale:
+            del self._active[tid]
+        return assigned
+
+
 def pair_faces_to_persons(
     persons: list[dict],
     faces: list[tuple[Box, float]],
     ioa_threshold: float = 0.6,
+    frame_shape: tuple[int, int] | None = None,
+    rescue_tracker: _FaceRescueTracker | None = None,
 ) -> list[TrackedPerson]:
-    """Match detected faces to tracked persons using unique highest-IoA containment."""
+    """Match detected faces to tracked persons and optionally rescue unmatched close-up faces."""
     candidates: list[tuple[float, int, int]] = []
     for p_idx, p in enumerate(persons):
         body_box = p["body_box"]
@@ -90,11 +159,28 @@ def pair_faces_to_persons(
                 face_conf=float(matched[1]) if matched else None,
             )
         )
+
+    if rescue_tracker is not None and frame_shape is not None:
+        h, w = frame_shape[:2]
+        unmatched = [faces[i] for i in range(len(faces)) if i not in used_faces]
+        for rescue_id, f_box, f_conf in rescue_tracker.match(unmatched):
+            synth_body = synthesize_upper_body_box(f_box, width=w, height=h)
+            if synth_body is None:
+                continue
+            paired.append(
+                TrackedPerson(
+                    track_id=rescue_id,
+                    body_box=synth_body,
+                    body_conf=float(f_conf) * 0.8,
+                    face_box=f_box,
+                    face_conf=float(f_conf),
+                )
+            )
     return paired
 
 
 class UltralyticsTrackerBackend:
-    """Ultralytics YOLOv8 detector paired with a person-only ByteTrack instance."""
+    """Ultralytics YOLOv8 detector paired with a person-only ByteTrack/BoT-SORT instance."""
 
     def __init__(
         self,
@@ -103,8 +189,10 @@ class UltralyticsTrackerBackend:
         device: str = "auto",
         conf_thresh: float = 0.25,
         tracker_cfg: str = "bytetrack.yaml",
+        track_buffer: int = 60,
     ) -> None:
         from ultralytics import YOLO
+        from ultralytics.trackers.bot_sort import BOTSORT
         from ultralytics.trackers.byte_tracker import BYTETracker
         from ultralytics.utils import IterableSimpleNamespace, YAML
         from ultralytics.utils.checks import check_yaml
@@ -124,7 +212,11 @@ class UltralyticsTrackerBackend:
             [self.person_cls, self.face_cls] if self.face_cls is not None else [self.person_cls]
         )
         bt_args = IterableSimpleNamespace(**YAML.load(check_yaml(tracker_cfg)))
-        self.byte_tracker = BYTETracker(bt_args)
+        bt_args.track_buffer = track_buffer
+        if "botsort" in str(tracker_cfg).lower():
+            self.byte_tracker = BOTSORT(bt_args)
+        else:
+            self.byte_tracker = BYTETracker(bt_args)
 
     @staticmethod
     def _resolve_weights(weights: str, fallback_weights: str) -> str:
@@ -151,7 +243,6 @@ class UltralyticsTrackerBackend:
 
     def track(self, frame: np.ndarray) -> tuple[list[dict], list[tuple[Box, float]]]:
         h, w = frame.shape[:2]
-        # Run predict at <= 0.1 so ByteTrack receives low-confidence candidates for Stage-2 recovery
         low_conf = min(self.conf_thresh, 0.1)
         results = self.model.predict(
             frame,
@@ -207,16 +298,20 @@ class PersonFaceTracker:
         device: str = "auto",
         conf_thresh: float = 0.25,
         tracker_cfg: str = "bytetrack.yaml",
+        track_buffer: int = 60,
         ioa_threshold: float = 0.6,
+        rescue_unmatched_faces: bool = True,
         backend: TrackerBackend | None = None,
     ) -> None:
         self.ioa_threshold = ioa_threshold
+        self._rescue_tracker = _FaceRescueTracker(ttl_frames=track_buffer) if rescue_unmatched_faces else None
         self.backend = backend or UltralyticsTrackerBackend(
             weights=weights,
             fallback_weights=fallback_weights,
             device=device,
             conf_thresh=conf_thresh,
             tracker_cfg=tracker_cfg,
+            track_buffer=track_buffer,
         )
 
     def update(self, frame: np.ndarray) -> list[TrackedPerson]:
@@ -232,4 +327,10 @@ class PersonFaceTracker:
             clipped = clamp_box(f_box, width=w, height=h)
             if clipped is not None:
                 clamped_faces.append((clipped, f_conf))
-        return pair_faces_to_persons(clamped_persons, clamped_faces, ioa_threshold=self.ioa_threshold)
+        return pair_faces_to_persons(
+            clamped_persons,
+            clamped_faces,
+            ioa_threshold=self.ioa_threshold,
+            frame_shape=(h, w),
+            rescue_tracker=self._rescue_tracker,
+        )

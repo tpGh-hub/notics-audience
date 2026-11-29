@@ -15,6 +15,7 @@ detector:
   device: auto  # auto | cuda | cpu
   conf_thresh: 0.25
   tracker_cfg: bytetrack.yaml
+  track_buffer: 60
   ioa_threshold: 0.6
 
 demographics:

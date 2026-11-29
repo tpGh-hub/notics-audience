@@ -19,7 +19,11 @@ class PrivacyGuard:
     @staticmethod
     def _fallback_head_box(body_box: Box) -> Box:
         x1, y1, x2, y2 = body_box
-        head_y2 = y1 + max(1, int(round((y2 - y1) * 0.35)))
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+        # Partial upper-body / seated boxes (aspect ratio < 1.8) have a larger head share
+        head_ratio = 0.60 if (bh / bw) < 1.8 else 0.35
+        head_y2 = y1 + max(1, int(round(bh * head_ratio)))
         return (x1, y1, x2, head_y2)
 
     def apply(self, frame: np.ndarray, tracks: list[TrackedPerson]) -> np.ndarray:

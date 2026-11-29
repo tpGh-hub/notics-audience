@@ -123,6 +123,7 @@ class AnalyticsPipeline:
                 device=self.cfg.detector.device,
                 conf_thresh=self.cfg.detector.conf_thresh,
                 tracker_cfg=self.cfg.detector.tracker_cfg,
+                track_buffer=self.cfg.detector.track_buffer,
                 ioa_threshold=self.cfg.detector.ioa_threshold,
             )
         return self._tracker

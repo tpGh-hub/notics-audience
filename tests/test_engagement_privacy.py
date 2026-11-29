@@ -44,3 +44,14 @@ def test_privacy_guard_blurs_face_and_upper_body_fallback():
     assert out.shape == frame.shape
     assert not np.array_equal(out[20:60, 40:80], frame[20:60, 40:80])
     assert np.array_equal(out[120:180, 120:180], frame[120:180, 120:180])
+
+
+def test_privacy_guard_expands_fallback_blur_for_partial_upper_body():
+    frame = np.zeros((240, 240, 3), dtype=np.uint8)
+    # Bright pattern at y=65..78 (50%-62% inside box y=10..130)
+    frame[65:78, 70:130] = 255
+    # Partial upper-body box: width=100, height=120 -> aspect_ratio=1.2 (< 1.8)
+    partial_person = TrackedPerson(1, (50, 10, 150, 130), 0.9, None, None)
+    guard = PrivacyGuard(privacy_blur=True, blur_kernel=31)
+    out = guard.apply(frame, [partial_person])
+    assert not np.array_equal(out[65:78, 70:130], frame[65:78, 70:130])
