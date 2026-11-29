@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Low-Light Smart DOOH &amp; People Analytics</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="ws-dot"></span>
+      <div>
+        <h1>LuminaCount DOOH</h1>
+        <p class="subtitle">Low-Light Privacy-Preserving Audience Analytics</p>
+      </div>
+    </div>
+
+    <nav class="tabs">
+      <button class="tab-btn active" data-tab="dashboard">Operator Dashboard</button>
+      <button class="tab-btn" data-tab="billboard">Smart Billboard</button>
+    </nav>
+
+    <div class="badges">
+      <span class="pill privacy-pill" id="privacy-pill">Zero-Storage · Blur ON</span>
+      <span class="pill light-pill" id="light-pill">Lum: --</span>
+    </div>
+  </header>
+
+  <main>
+    <!-- VIEW 1: OPERATOR DASHBOARD -->
+    <section id="view-dashboard" class="view active">
+      <div class="dashboard-grid">
+        <div class="panel stream-panel">
+          <div class="panel-header">
+            <h2>Live Anonymized Edge Preview</h2>
+            <span class="meta-text" id="pipeline-status">status: idle · -- FPS</span>
+          </div>
+          <div class="stream-frame">
+            <img id="mjpeg-stream" src="/api/stream.mjpeg" alt="Live Privacy Preview" />
+          </div>
+
+          <div class="controls-grid">
+            <label class="control">
+              <span>Privacy Blur (Default ON)</span>
+              <input type="checkbox" id="ctrl-privacy" checked />
+            </label>
+            <label class="control">
+              <span>Enhancer Mode</span>
+              <select id="ctrl-enhancer">
+                <option value="auto">auto</option>
+                <option value="clahe_gamma">clahe_gamma</option>
+                <option value="zero_dce">zero_dce</option>
+                <option value="off">off</option>
+              </select>
+            </label>
+            <label class="control">
+              <span>Demo Darkener (<span id="darken-val">1.00</span>)</span>
+              <input type="range" id="ctrl-darken" min="0.1" max="1.0" step="0.05" value="1.0" />
+            </label>
+            <label class="control">
+              <span>Ad Cooldown (s)</span>
+              <input type="number" id="ctrl-cooldown" min="0" max="300" step="1" value="12" />
+            </label>
+          </div>
+        </div>
+
+        <div class="right-col">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">Active Viewers</span>
+              <strong class="kpi-value" id="kpi-active">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Unique Visitors</span>
+              <strong class="kpi-value" id="kpi-unique">0</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Avg Dwell Time</span>
+              <strong class="kpi-value" id="kpi-dwell">0.0s</strong>
+            </div>
+            <div class="kpi-card">
+              <span class="kpi-label">Attention Rate</span>
+              <strong class="kpi-value" id="kpi-attention">0%</strong>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Active Demographics Breakdown</h2>
+              <span class="meta-text" id="enhancer-used">enhancer: passthrough</span>
+            </div>
+            <div class="demo-columns">
+              <div>
+                <h3>Age Buckets</h3>
+                <div id="age-bars" class="bar-list"></div>
+              </div>
+              <div>
+                <h3>Gender</h3>
+                <div id="gender-bars" class="bar-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-header">
+              <h2>Ad Decision Engine</h2>
+              <span class="pill" id="dash-ad-segment">default_ambient</span>
+            </div>
+            <p class="ad-reason" id="dash-ad-reason">Awaiting frames...</p>
+            <ul id="ad-history" class="history-list"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 2: SMART BILLBOARD -->
+    <section id="view-billboard" class="view">
+      <div class="billboard-wrapper" id="billboard-stage">
+        <div class="billboard-media">
+          <img id="billboard-img" src="/assets/ads/default_ambient.svg" alt="Active Smart Ad" />
+        </div>
+        <div class="billboard-footer">
+          <div>
+            <span class="pill" id="bb-segment">default_ambient</span>
+            <h2 id="bb-title">Evening Mall Specials</h2>
+            <p id="bb-reason">Default Ambient Mall Promotion</p>
+          </div>
+          <div class="bb-actions">
+            <span class="meta-text" id="bb-audience">0 active · 0% attention</span>
+            <button id="btn-fullscreen" class="primary-btn">Fullscreen</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -272,7 +272,7 @@ class AnalyticsPipeline:
         if not force and (now - self._last_flush_ts) < self.cfg.storage.flush_interval_sec:
             return
         with self._lock:
-            if self._latest_summary is None:
+            if self._latest_summary is None or not self._low_light_samples:
                 return
             summary = self._latest_summary
             demos = dict(self._latest_demos)
