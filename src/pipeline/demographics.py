@@ -1,0 +1,220 @@
+"""Periodic batched MiVOLO v2 demographic estimation with body-only fallback."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+from statistics import median
+from typing import Protocol
+
+import cv2
+import numpy as np
+import torch
+
+from src.pipeline.detector_tracker import Box, TrackedPerson, clamp_box
+
+
+def age_to_bucket(age: float) -> str:
+    """Map continuous predicted age into discrete DOOH audience buckets."""
+    if age < 13.0:
+        return "child"
+    if age < 18.0:
+        return "teen"
+    if age < 31.0:
+        return "young_adult"
+    if age < 51.0:
+        return "adult"
+    return "senior"
+
+
+@dataclass(slots=True)
+class DemographicEstimate:
+    age: float
+    age_bucket: str
+    gender: str
+    sample_count: int
+    used_face: bool
+
+
+@dataclass(slots=True)
+class _IdVoteState:
+    ages: list[float] = field(default_factory=list)
+    genders: list[str] = field(default_factory=list)
+    last_infer_frame: int = -10_000
+    had_face_sample: bool = False
+
+
+class DemographicBackend(Protocol):
+    def predict_batch(
+        self,
+        face_crops: list[np.ndarray | None],
+        body_crops: list[np.ndarray],
+    ) -> list[tuple[float, str]]:
+        """Return list of (age, gender) predictions for each (face, body) pair."""
+
+
+class MiVOLOBackend:
+    """Hugging Face iitolstykh/mivolo_v2 FP16/FP32 inference backend."""
+
+    def __init__(self, model_id: str = "iitolstykh/mivolo_v2", device: str = "auto") -> None:
+        from transformers import AutoConfig, AutoImageProcessor, AutoModelForImageClassification
+
+        if device == "auto":
+            self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            self.device = torch.device(device)
+        dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+
+        self.config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
+        self.processor = AutoImageProcessor.from_pretrained(model_id, trust_remote_code=True)
+        self.model = AutoModelForImageClassification.from_pretrained(
+            model_id,
+            trust_remote_code=True,
+            torch_dtype=dtype,
+        ).to(self.device)
+        self.model.eval()
+        self.dtype = dtype
+
+    @torch.inference_mode()
+    def predict_batch(
+        self,
+        face_crops: list[np.ndarray | None],
+        body_crops: list[np.ndarray],
+    ) -> list[tuple[float, str]]:
+        if not body_crops:
+            return []
+
+        rgb_bodies = [cv2.cvtColor(b, cv2.COLOR_BGR2RGB) for b in body_crops]
+        blank = np.zeros((64, 64, 3), dtype=np.uint8)
+        rgb_faces = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) if f is not None else blank for f in face_crops]
+
+        body_px = self.processor(images=rgb_bodies)["pixel_values"].to(self.device, dtype=self.dtype)
+        face_px = self.processor(images=rgb_faces)["pixel_values"].to(self.device, dtype=self.dtype)
+        for idx, f in enumerate(face_crops):
+            if f is None:
+                face_px[idx].zero_()
+
+        outputs = self.model(faces_input=face_px, body_input=body_px)
+        ages = outputs.age_output.detach().float().cpu().view(-1).tolist()
+        gender_probs = outputs.gender_class_idx.detach().cpu().view(-1).tolist() if hasattr(outputs, "gender_class_idx") else None
+        if gender_probs is None and hasattr(outputs, "gender_output"):
+            g_tensor = outputs.gender_output.detach().float().cpu()
+            if g_tensor.ndim == 2 and g_tensor.shape[-1] >= 2:
+                gender_probs = g_tensor.argmax(dim=-1).tolist()
+            else:
+                gender_probs = [1 if float(v) >= 0.5 else 0 for v in g_tensor.view(-1).tolist()]
+
+        results: list[tuple[float, str]] = []
+        id2label = getattr(self.config, "id2label", {0: "male", 1: "female"})
+        for age_val, g_idx in zip(ages, gender_probs or [0] * len(ages)):
+            label = str(id2label.get(int(g_idx), "male")).lower()
+            gender = "female" if "female" in label or int(g_idx) == 1 and "male" not in label else "male"
+            results.append((max(1.0, min(100.0, float(age_val))), gender))
+        return results
+
+
+class DemographicEstimator:
+    """Schedules periodic batched MiVOLO inference and stabilizes per-ID estimates via voting."""
+
+    def __init__(
+        self,
+        model_id: str = "iitolstykh/mivolo_v2",
+        device: str = "auto",
+        infer_interval_frames: int = 15,
+        max_samples_per_id: int = 5,
+        min_crop_px: int = 24,
+        backend: DemographicBackend | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self.device = device
+        self.infer_interval_frames = infer_interval_frames
+        self.max_samples_per_id = max_samples_per_id
+        self.min_crop_px = min_crop_px
+        self._backend = backend
+        self._states: dict[int, _IdVoteState] = {}
+
+    def _get_backend(self) -> DemographicBackend:
+        if self._backend is None:
+            self._backend = MiVOLOBackend(model_id=self.model_id, device=self.device)
+        return self._backend
+
+    def _safe_crop(self, frame: np.ndarray, box: Box, min_px: int) -> np.ndarray | None:
+        h, w = frame.shape[:2]
+        clipped = clamp_box(box, width=w, height=h)
+        if clipped is None:
+            return None
+        x1, y1, x2, y2 = clipped
+        if (x2 - x1) < min_px or (y2 - y1) < min_px:
+            return None
+        return frame[y1:y2, x1:x2].copy()
+
+    def process(
+        self,
+        frame: np.ndarray,
+        tracks: list[TrackedPerson],
+        frame_idx: int,
+    ) -> dict[int, DemographicEstimate]:
+        pending_ids: list[int] = []
+        pending_faces: list[np.ndarray | None] = []
+        pending_bodies: list[np.ndarray] = []
+        pending_has_face: list[bool] = []
+
+        for person in tracks:
+            st = self._states.setdefault(person.track_id, _IdVoteState())
+            if len(st.ages) >= self.max_samples_per_id:
+                continue
+
+            has_face = person.face_box is not None
+            due_initial = len(st.ages) == 0
+            due_interval = (frame_idx - st.last_infer_frame) >= self.infer_interval_frames
+            due_new_face = has_face and not st.had_face_sample
+
+            if not (due_initial or due_interval or due_new_face):
+                continue
+
+            body_crop = self._safe_crop(frame, person.body_box, self.min_crop_px)
+            if body_crop is None:
+                continue
+            face_crop = (
+                self._safe_crop(frame, person.face_box, min(12, self.min_crop_px))
+                if person.face_box is not None
+                else None
+            )
+
+            pending_ids.append(person.track_id)
+            pending_bodies.append(body_crop)
+            pending_faces.append(face_crop)
+            pending_has_face.append(face_crop is not None)
+
+        if pending_ids:
+            preds = self._get_backend().predict_batch(pending_faces, pending_bodies)
+            # Release temporary image crops immediately from RAM
+            del pending_faces, pending_bodies
+            for tid, has_face, (age_val, gender_val) in zip(pending_ids, pending_has_face, preds):
+                st = self._states[tid]
+                st.ages.append(float(age_val))
+                st.genders.append(gender_val)
+                st.last_infer_frame = frame_idx
+                if has_face:
+                    st.had_face_sample = True
+
+        estimates: dict[int, DemographicEstimate] = {}
+        for person in tracks:
+            st = self._states.get(person.track_id)
+            if st is None or not st.ages:
+                continue
+            med_age = float(median(st.ages))
+            counts = Counter(st.genders)
+            top_gender = counts.most_common(1)[0][0]
+            estimates[person.track_id] = DemographicEstimate(
+                age=round(med_age, 1),
+                age_bucket=age_to_bucket(med_age),
+                gender=top_gender,
+                sample_count=len(st.ages),
+                used_face=st.had_face_sample,
+            )
+        return estimates
+
+    def purge_ids(self, track_ids: list[int]) -> None:
+        for tid in track_ids:
+            self._states.pop(tid, None)
