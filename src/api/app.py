@@ -6,13 +6,14 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.ads.catalog import default_ad_catalog
 from src.api.schemas import AdItemSchema, RuntimeConfigPatch, RuntimeConfigView
 from src.config import AppConfig
+from src.pipeline.ingestion import FrameSourceError
 from src.pipeline.runner import AnalyticsPipeline
 from src.storage.db import AnalyticsDB
 
@@ -101,7 +102,10 @@ def create_app(
 
     @app.patch("/api/config", response_model=RuntimeConfigView)
     def patch_config(patch: RuntimeConfigPatch):
-        return pipe.update_config(patch)
+        try:
+            return pipe.update_config(patch)
+        except FrameSourceError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/stream.mjpeg")
     async def stream_mjpeg():

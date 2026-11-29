@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class AdItemSchema(BaseModel):
@@ -56,6 +56,8 @@ class RuntimeConfigView(BaseModel):
 
 
 class RuntimeConfigPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     source: int | str | None = None
     demo_darken_factor: float | None = Field(default=None, ge=0.1, le=1.0)
     enhancer_mode: Literal["auto", "clahe_gamma", "zero_dce", "off"] | None = None
@@ -66,13 +68,22 @@ class RuntimeConfigPatch(BaseModel):
     @field_validator("source")
     @classmethod
     def validate_source_path(cls, value: int | str | None) -> int | str | None:
-        if value is None or isinstance(value, int):
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("source cannot be a boolean")
+        if isinstance(value, int):
+            if value < 0:
+                raise ValueError("webcam index must be >= 0")
             return value
         s = str(value).strip()
+        if not s:
+            raise ValueError("source cannot be empty")
         if s.isdigit():
             return int(s)
         if s.startswith(("rtsp://", "http://", "https://")):
             return s
-        if not Path(s).exists():
-            raise ValueError(f"Video source path does not exist: {s}")
+        p = Path(s)
+        if not p.is_file():
+            raise ValueError(f"Video source file does not exist: {s}")
         return s

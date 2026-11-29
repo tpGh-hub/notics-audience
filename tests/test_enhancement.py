@@ -41,3 +41,21 @@ def test_demo_darkener_reduces_luminance():
 def test_missing_video_source_raises_typed_error():
     with pytest.raises(FrameSourceError):
         FrameSource(source="nonexistent_file_12345.mp4")
+
+
+def test_zero_dce_default_init_preserves_color_uniformity_and_brightens():
+    dark = np.full((64, 64, 3), 30, dtype=np.uint8)
+    enhancer = AdaptiveEnhancer(mode="zero_dce", dark_threshold=75.0, device="cpu")
+    res = enhancer.enhance(dark)
+    assert compute_luminance(res.frame) > 45.0
+    # Neutral gray input should remain uniform across channels (no random RGB artifacts)
+    channel_means = res.frame.mean(axis=(0, 1))
+    assert np.max(channel_means) - np.min(channel_means) < 5.0
+
+
+def test_corrupt_video_file_raises_frame_source_error_on_read(tmp_path):
+    bad_file = tmp_path / "corrupt.mp4"
+    bad_file.write_bytes(b"not a real mp4 file")
+    with pytest.raises(FrameSourceError):
+        with FrameSource(source=str(bad_file)) as src:
+            src.read()

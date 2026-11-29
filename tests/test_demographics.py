@@ -52,3 +52,45 @@ def test_tiny_and_out_of_bounds_crops_skipped_safely():
     tiny = TrackedPerson(2, (0, 0, 10, 10), 0.9, None, None)
     res = est.process(frame, [tiny], frame_idx=0)
     assert 2 not in res
+
+
+def test_mivolo_backend_passes_bgr_crops_and_uses_gender_id2label():
+    import torch
+    from types import SimpleNamespace
+    from src.pipeline.demographics import MiVOLOBackend
+
+    captured = {}
+
+    class FakeProcessor:
+        def __call__(self, images):
+            captured.setdefault("batches", []).append(images)
+            arr = np.stack([cv2.resize(img, (16, 16)) for img in images]).astype(np.float32)
+            return {"pixel_values": torch.from_numpy(arr).permute(0, 3, 1, 2)}
+
+    class FakeModel:
+        def __call__(self, faces_input, body_input):
+            return SimpleNamespace(
+                age_output=torch.tensor([29.0]),
+                gender_class_idx=torch.tensor([0]),
+            )
+
+    import cv2
+
+    backend = MiVOLOBackend.__new__(MiVOLOBackend)
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+    backend.config = SimpleNamespace(
+        id2label={0: "LABEL_0", 1: "LABEL_1"},
+        gender_id2label={0: "female", 1: "male"},
+    )
+    backend.processor = FakeProcessor()
+    backend.model = FakeModel()
+
+    # Pure BGR blue=[200, 10, 5] -> must NOT be swapped to RGB [5, 10, 200]
+    body_bgr = np.full((40, 40, 3), [200, 10, 5], dtype=np.uint8)
+    face_bgr = np.full((30, 30, 3), [200, 10, 5], dtype=np.uint8)
+    preds = backend.predict_batch([face_bgr], [body_bgr])
+
+    assert preds == [(29.0, "female")]
+    passed_body = captured["batches"][0][0]
+    assert tuple(passed_body[0, 0].tolist()) == (200, 10, 5)

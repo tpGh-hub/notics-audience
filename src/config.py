@@ -20,6 +20,7 @@ class EnhancementConfig(BaseModel):
     dark_threshold: float = Field(default=75.0, ge=0.0, le=255.0)
     gamma: float = Field(default=1.6, ge=0.5, le=5.0)
     clahe_clip_limit: float = Field(default=2.5, ge=0.5, le=10.0)
+    zero_dce_weights: str | None = None
 
 
 class DetectorConfig(BaseModel):

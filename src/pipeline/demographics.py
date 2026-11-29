@@ -84,19 +84,24 @@ class MiVOLOBackend:
         if not body_crops:
             return []
 
-        rgb_bodies = [cv2.cvtColor(b, cv2.COLOR_BGR2RGB) for b in body_crops]
         blank = np.zeros((64, 64, 3), dtype=np.uint8)
-        rgb_faces = [cv2.cvtColor(f, cv2.COLOR_BGR2RGB) if f is not None else blank for f in face_crops]
+        # MiVOLOImageProcessor expects OpenCV BGR arrays directly (swaps channels internally)
+        bgr_bodies = list(body_crops)
+        bgr_faces = [f if f is not None else blank for f in face_crops]
 
-        body_px = self.processor(images=rgb_bodies)["pixel_values"].to(self.device, dtype=self.dtype)
-        face_px = self.processor(images=rgb_faces)["pixel_values"].to(self.device, dtype=self.dtype)
+        body_px = self.processor(images=bgr_bodies)["pixel_values"].to(self.device, dtype=self.dtype)
+        face_px = self.processor(images=bgr_faces)["pixel_values"].to(self.device, dtype=self.dtype)
         for idx, f in enumerate(face_crops):
             if f is None:
                 face_px[idx].zero_()
 
         outputs = self.model(faces_input=face_px, body_input=body_px)
         ages = outputs.age_output.detach().float().cpu().view(-1).tolist()
-        gender_probs = outputs.gender_class_idx.detach().cpu().view(-1).tolist() if hasattr(outputs, "gender_class_idx") else None
+        gender_probs = (
+            outputs.gender_class_idx.detach().cpu().view(-1).tolist()
+            if hasattr(outputs, "gender_class_idx")
+            else None
+        )
         if gender_probs is None and hasattr(outputs, "gender_output"):
             g_tensor = outputs.gender_output.detach().float().cpu()
             if g_tensor.ndim == 2 and g_tensor.shape[-1] >= 2:
@@ -105,10 +110,14 @@ class MiVOLOBackend:
                 gender_probs = [1 if float(v) >= 0.5 else 0 for v in g_tensor.view(-1).tolist()]
 
         results: list[tuple[float, str]] = []
-        id2label = getattr(self.config, "id2label", {0: "male", 1: "female"})
+        id2label = getattr(self.config, "gender_id2label", None) or getattr(
+            self.config, "id2label", {0: "male", 1: "female"}
+        )
         for age_val, g_idx in zip(ages, gender_probs or [0] * len(ages)):
-            label = str(id2label.get(int(g_idx), "male")).lower()
-            gender = "female" if "female" in label or int(g_idx) == 1 and "male" not in label else "male"
+            idx_int = int(g_idx)
+            raw_label = id2label.get(idx_int, id2label.get(str(idx_int), "male"))
+            label = str(raw_label).lower()
+            gender = "female" if "female" in label else "male"
             results.append((max(1.0, min(100.0, float(age_val))), gender))
         return results
 

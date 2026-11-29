@@ -22,3 +22,67 @@ def test_api_health_stats_ads_and_config_validation(tmp_path):
     ok = client.patch("/api/config", json={"privacy_blur": True, "enhancer_mode": "clahe_gamma"})
     assert ok.status_code == 200
     assert ok.json()["enhancer_mode"] == "clahe_gamma"
+
+
+def test_api_config_rejects_empty_dir_negative_bool_and_unknown_keys(tmp_path):
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "test.db")
+    app = create_app(cfg=cfg, start_pipeline=False)
+    client = TestClient(app)
+
+    for payload in [
+        {"source": ""},
+        {"source": "src"},
+        {"source": -1},
+        {"source": True},
+        {"unknown_key": 123},
+    ]:
+        resp = client.patch("/api/config", json=payload)
+        assert resp.status_code == 422, f"Expected 422 for {payload}, got {resp.status_code}"
+
+
+def test_concurrent_step_and_source_switch_plus_eos_reset(tmp_path):
+    import cv2
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+    from src.api.schemas import RuntimeConfigPatch
+    from src.pipeline.runner import AnalyticsPipeline
+
+    v1 = tmp_path / "v1.mp4"
+    v2 = tmp_path / "v2.mp4"
+    for p in (v1, v2):
+        w = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+        for _ in range(3):
+            w.write(np.full((120, 160, 3), 20, dtype=np.uint8))
+        w.release()
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    cfg = AppConfig()
+    cfg.input.source = str(v1)
+    cfg.storage.db_path = str(tmp_path / "conc.db")
+    pipe = AnalyticsPipeline(cfg, tracker=StubTracker(), demographics=StubDemo())
+
+    def step_worker():
+        for _ in range(10):
+            pipe.step_once()
+
+    def cfg_worker():
+        for idx in range(6):
+            pipe.update_config(RuntimeConfigPatch(source=str(v2 if idx % 2 == 0 else v1)))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(step_worker)
+        f2 = pool.submit(cfg_worker)
+        f1.result()
+        f2.result()
+    pipe.stop()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 import sqlite3
 import threading
@@ -35,51 +36,51 @@ class AnalyticsDB:
         return sqlite3.connect(self.db_path, check_same_thread=False)
 
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS rollups (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    timestamp_iso TEXT NOT NULL,
-                    active_count INTEGER NOT NULL,
-                    unique_visitors_delta INTEGER NOT NULL,
-                    avg_dwell_sec REAL NOT NULL,
-                    attention_rate REAL NOT NULL,
-                    age_bucket_counts_json TEXT NOT NULL,
-                    gender_counts_json TEXT NOT NULL,
-                    current_ad_id TEXT NOT NULL,
-                    low_light_ratio REAL NOT NULL
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS rollups (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        timestamp_iso TEXT NOT NULL,
+                        active_count INTEGER NOT NULL,
+                        unique_visitors_delta INTEGER NOT NULL,
+                        avg_dwell_sec REAL NOT NULL,
+                        attention_rate REAL NOT NULL,
+                        age_bucket_counts_json TEXT NOT NULL,
+                        gender_counts_json TEXT NOT NULL,
+                        current_ad_id TEXT NOT NULL,
+                        low_light_ratio REAL NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.commit()
 
     def insert_rollup(self, record: RollupRecord) -> None:
-        with self._lock, self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO rollups (
-                    timestamp_iso, active_count, unique_visitors_delta,
-                    avg_dwell_sec, attention_rate, age_bucket_counts_json,
-                    gender_counts_json, current_ad_id, low_light_ratio
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    record.timestamp_iso,
-                    int(record.active_count),
-                    int(record.unique_visitors_delta),
-                    float(record.avg_dwell_sec),
-                    float(record.attention_rate),
-                    json.dumps(record.age_bucket_counts),
-                    json.dumps(record.gender_counts),
-                    record.current_ad_id,
-                    float(record.low_light_ratio),
-                ),
-            )
-            conn.commit()
+        with self._lock, closing(self._connect()) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO rollups (
+                        timestamp_iso, active_count, unique_visitors_delta,
+                        avg_dwell_sec, attention_rate, age_bucket_counts_json,
+                        gender_counts_json, current_ad_id, low_light_ratio
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record.timestamp_iso,
+                        int(record.active_count),
+                        int(record.unique_visitors_delta),
+                        float(record.avg_dwell_sec),
+                        float(record.attention_rate),
+                        json.dumps(record.age_bucket_counts),
+                        json.dumps(record.gender_counts),
+                        record.current_ad_id,
+                        float(record.low_light_ratio),
+                    ),
+                )
 
     def get_recent_rollups(self, limit: int = 60) -> list[RollupRecord]:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             rows = conn.execute(
                 """
                 SELECT timestamp_iso, active_count, unique_visitors_delta,
@@ -108,7 +109,7 @@ class AnalyticsDB:
         ]
 
     def get_totals(self) -> dict:
-        with self._lock, self._connect() as conn:
+        with self._lock, closing(self._connect()) as conn:
             row = conn.execute(
                 """
                 SELECT COALESCE(SUM(unique_visitors_delta), 0),

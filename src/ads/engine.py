@@ -37,6 +37,7 @@ class AdDecisionEngine:
 
         self._current_ad: AdItem | None = None
         self._last_switch_ts: float | None = None
+        self._recent_obs: dict[int, tuple[float, TrackEngagement, DemographicEstimate | None]] = {}
 
     @staticmethod
     def _map_segment(est: DemographicEstimate, has_child: bool) -> str:
@@ -54,17 +55,23 @@ class AdDecisionEngine:
         demographics: dict[int, DemographicEstimate],
         now_ts: float,
     ) -> AdDecision:
+        for tid, eng in summary.tracks.items():
+            if (now_ts - eng.last_seen_ts) <= self.window_sec:
+                self._recent_obs[tid] = (eng.last_seen_ts, eng, demographics.get(tid))
+
+        stale_ids = [
+            tid for tid, (obs_ts, _, _) in self._recent_obs.items() if (now_ts - obs_ts) > self.window_sec
+        ]
+        for tid in stale_ids:
+            del self._recent_obs[tid]
+
         has_child = any(
-            demographics[tid].age_bucket == "child"
-            for tid in summary.tracks
-            if tid in demographics
+            est is not None and est.age_bucket == "child"
+            for _, _, est in self._recent_obs.values()
         )
 
         scores: dict[str, float] = {}
-        for tid, eng in summary.tracks.items():
-            if (now_ts - eng.last_seen_ts) > self.window_sec:
-                continue
-            est = demographics.get(tid)
+        for _, eng, est in self._recent_obs.values():
             if est is None:
                 continue
             seg = self._map_segment(est, has_child=has_child)

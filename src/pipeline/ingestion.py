@@ -28,13 +28,17 @@ class FrameSource:
         source: int | str = 0,
         demo_darken_factor: float = 1.0,
         loop_video: bool = False,
+        max_consecutive_failures: int = 5,
     ) -> None:
         self.source = source
         self.demo_darken_factor = demo_darken_factor
         self.loop_video = loop_video
+        self.max_consecutive_failures = max_consecutive_failures
+        self._frames_read = 0
+        self._consecutive_failures = 0
         self._is_file = isinstance(source, str) and not str(source).startswith(("rtsp://", "http://", "https://"))
 
-        if self._is_file and not Path(str(source)).exists():
+        if self._is_file and not Path(str(source)).is_file():
             raise FrameSourceError(f"Video file does not exist: {source}")
 
         self._cap = cv2.VideoCapture(source)
@@ -46,13 +50,23 @@ class FrameSource:
         """Read next frame into RAM, applying synthetic darkener if configured."""
         ok, frame = self._cap.read()
         if not ok or frame is None:
+            if self._is_file and self._frames_read == 0:
+                raise FrameSourceError(f"Corrupt or empty video file: {self.source}")
             if self._is_file and self.loop_video:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
-                    return None
+                    raise FrameSourceError(f"Unable to loop video source: {self.source}")
+            elif not self._is_file:
+                self._consecutive_failures += 1
+                if self._consecutive_failures >= self.max_consecutive_failures:
+                    raise FrameSourceError(f"Stream disconnected: {self.source}")
+                return None
             else:
                 return None
+
+        self._consecutive_failures = 0
+        self._frames_read += 1
         if self.demo_darken_factor < 0.999:
             frame = apply_demo_darkener(frame, self.demo_darken_factor)
         return frame

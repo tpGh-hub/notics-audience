@@ -71,6 +71,7 @@ class AnalyticsPipeline:
             gamma=cfg.enhancement.gamma,
             clahe_clip_limit=cfg.enhancement.clahe_clip_limit,
             device=cfg.detector.device,
+            zero_dce_weights=cfg.enhancement.zero_dce_weights,
         )
         self._tracker = tracker
         self._demographics = demographics
@@ -93,6 +94,7 @@ class AnalyticsPipeline:
         )
 
         self._lock = threading.Lock()
+        self._source_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._frame_idx = 0
@@ -136,13 +138,26 @@ class AnalyticsPipeline:
             )
         return self._demographics
 
-    def _ensure_source(self) -> FrameSource:
-        if self._source is None:
-            self._source = self._source_factory(
-                self.cfg.input.source,
-                self.cfg.input.demo_darken_factor,
-            )
-        return self._source
+    def _release_source_locked(self) -> None:
+        if self._source is not None:
+            self._source.release()
+            self._source = None
+
+    def _read_next_frame(self) -> np.ndarray | None:
+        with self._source_lock:
+            if self._source is None:
+                self._source = self._source_factory(
+                    self.cfg.input.source,
+                    self.cfg.input.demo_darken_factor,
+                )
+            try:
+                frame = self._source.read()
+            except FrameSourceError:
+                self._release_source_locked()
+                raise
+            if frame is None:
+                self._release_source_locked()
+            return frame
 
     @staticmethod
     def _annotate_preview(
@@ -180,19 +195,28 @@ class AnalyticsPipeline:
         now_iso = datetime.now(timezone.utc).isoformat()
 
         try:
-            src = self._ensure_source()
-            raw_frame = src.read()
+            raw_frame = self._read_next_frame()
         except FrameSourceError as exc:
             with self._lock:
                 self._latest_telemetry = self._latest_telemetry.model_copy(
-                    update={"timestamp_iso": now_iso, "status": f"source_error: {exc}"}
+                    update={
+                        "timestamp_iso": now_iso,
+                        "status": f"source_error: {exc}",
+                        "active_count": 0,
+                        "fps": 0.0,
+                    }
                 )
                 return self._latest_telemetry
 
         if raw_frame is None:
             with self._lock:
                 self._latest_telemetry = self._latest_telemetry.model_copy(
-                    update={"timestamp_iso": now_iso, "status": "end_of_stream"}
+                    update={
+                        "timestamp_iso": now_iso,
+                        "status": "end_of_stream",
+                        "active_count": 0,
+                        "fps": 0.0,
+                    }
                 )
                 return self._latest_telemetry
 
@@ -211,16 +235,6 @@ class AnalyticsPipeline:
             self._get_demographics().purge_ids(expired)
 
         decision = self.ad_engine.decide(summary, demo_est, now_ts=now_ts)
-        if decision.switched:
-            self._ad_history.appendleft(
-                AdSwitchEventSchema(
-                    timestamp_iso=now_iso,
-                    ad_id=decision.ad.ad_id,
-                    title=decision.ad.title,
-                    segment=decision.ad.segment,
-                    reason=decision.reason,
-                )
-            )
 
         age_counts = dict(Counter(est.age_bucket for est in demo_est.values()))
         gender_counts = dict(Counter(est.gender for est in demo_est.values()))
@@ -230,15 +244,24 @@ class AnalyticsPipeline:
         ok, buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         jpeg_bytes = buf.tobytes() if ok else None
 
-        # Explicitly release temporary frame buffers from RAM
         del raw_frame, enh, work_frame, preview
 
         elapsed = max(1e-4, time.perf_counter() - t_start)
         fps = round(1.0 / elapsed, 1)
-        self._frame_idx += 1
-        self._low_light_samples.append(1 if is_low_light else 0)
 
         with self._lock:
+            self._frame_idx += 1
+            self._low_light_samples.append(1 if is_low_light else 0)
+            if decision.switched:
+                self._ad_history.appendleft(
+                    AdSwitchEventSchema(
+                        timestamp_iso=now_iso,
+                        ad_id=decision.ad.ad_id,
+                        title=decision.ad.title,
+                        segment=decision.ad.segment,
+                        reason=decision.reason,
+                    )
+                )
             self._latest_jpeg = jpeg_bytes
             self._latest_summary = summary
             self._latest_demos = demo_est
@@ -263,9 +286,10 @@ class AnalyticsPipeline:
                 segment_scores=decision.segment_scores,
                 ad_history=list(self._ad_history),
             )
+            telemetry_out = self._latest_telemetry
 
         self.flush_rollup(force=False)
-        return self._latest_telemetry
+        return telemetry_out
 
     def flush_rollup(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -313,15 +337,27 @@ class AnalyticsPipeline:
             )
 
     def update_config(self, patch: RuntimeConfigPatch) -> RuntimeConfigView:
+        new_source = None
+        if patch.source is not None and patch.source != self.cfg.input.source:
+            darken = (
+                patch.demo_darken_factor
+                if patch.demo_darken_factor is not None
+                else self.cfg.input.demo_darken_factor
+            )
+            new_source = self._source_factory(patch.source, darken)
+
+        with self._source_lock:
+            if new_source is not None:
+                self._release_source_locked()
+                self._source = new_source
+            elif patch.demo_darken_factor is not None and self._source is not None:
+                self._source.demo_darken_factor = patch.demo_darken_factor
+
         with self._lock:
-            reopen_source = False
-            if patch.source is not None and patch.source != self.cfg.input.source:
+            if patch.source is not None:
                 self.cfg.input.source = patch.source
-                reopen_source = True
             if patch.demo_darken_factor is not None:
                 self.cfg.input.demo_darken_factor = patch.demo_darken_factor
-                if self._source is not None:
-                    self._source.demo_darken_factor = patch.demo_darken_factor
             if patch.enhancer_mode is not None:
                 self.cfg.enhancement.enhancer_mode = patch.enhancer_mode
                 self.enhancer.mode = patch.enhancer_mode
@@ -334,23 +370,24 @@ class AnalyticsPipeline:
             if patch.min_display_sec is not None:
                 self.cfg.ads.min_display_sec = patch.min_display_sec
                 self.ad_engine.min_display_sec = patch.min_display_sec
-
-            if reopen_source and self._source is not None:
-                self._source.release()
-                self._source = None
         return self.get_runtime_config()
 
     def _run_loop(self) -> None:
         interval = 1.0 / max(1.0, self.cfg.input.target_fps)
-        while not self._stop_event.is_set():
-            t0 = time.perf_counter()
-            self.step_once()
-            dt = time.perf_counter() - t0
-            sleep_for = interval - dt
-            if sleep_for > 0:
-                self._stop_event.wait(sleep_for)
-            if self._latest_telemetry.status.startswith("source_error"):
-                self._stop_event.wait(1.0)
+        try:
+            while not self._stop_event.is_set():
+                t0 = time.perf_counter()
+                telemetry = self.step_once()
+                if telemetry.status == "end_of_stream" or telemetry.status.startswith("source_error"):
+                    self._stop_event.wait(1.0)
+                    continue
+                dt = time.perf_counter() - t0
+                sleep_for = interval - dt
+                if sleep_for > 0:
+                    self._stop_event.wait(sleep_for)
+        finally:
+            with self._source_lock:
+                self._release_source_locked()
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -362,7 +399,7 @@ class AnalyticsPipeline:
     def stop(self) -> None:
         self._stop_event.set()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3.0)
-        if self._source is not None:
-            self._source.release()
-            self._source = None
+            self._thread.join(timeout=5.0)
+        if self._thread is None or not self._thread.is_alive():
+            with self._source_lock:
+                self._release_source_locked()

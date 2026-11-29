@@ -33,3 +33,75 @@ def test_tracker_wrapper_uses_injected_backend():
     assert len(res) == 1
     assert res[0].track_id == 7
     assert res[0].face_box == (20, 10, 45, 40)
+
+
+def test_resolve_weights_uses_correct_hf_repo_and_warns_on_fallback(monkeypatch, caplog, tmp_path):
+    from src.pipeline import detector_tracker as dt
+
+    calls = []
+
+    def fake_hf_download(repo_id, filename, local_dir):
+        calls.append((repo_id, filename))
+        raise OSError("offline")
+
+    monkeypatch.setattr("huggingface_hub.hf_hub_download", fake_hf_download)
+    missing_path = str(tmp_path / "yolov8x_person_face.pt")
+    with caplog.at_level("WARNING"):
+        res = dt.UltralyticsTrackerBackend._resolve_weights(missing_path, "yolov8n.pt")
+
+    assert calls == [("iitolstykh/YOLO-Face-Person-Detector", "yolov8x_person_face.pt")]
+    assert res == "yolov8n.pt"
+    assert any("falling back" in rec.message.lower() for rec in caplog.records)
+
+
+def test_ultralytics_backend_tracks_only_persons_and_keeps_raw_faces(monkeypatch):
+    import torch
+    from ultralytics.engine.results import Boxes
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.utils import IterableSimpleNamespace, YAML
+    from ultralytics.utils.checks import check_yaml
+    from src.pipeline.detector_tracker import UltralyticsTrackerBackend
+
+    class FakeResult:
+        def __init__(self, boxes):
+            self.boxes = boxes
+
+    # Frame 1: high conf person (0.9) + face (0.85)
+    # Frame 2: low-light person drops to 0.15 (below 0.25, recovered by ByteTrack Stage 2) + new face
+    frames_boxes = [
+        Boxes(
+            torch.tensor([[10, 10, 100, 200, 0.90, 0], [35, 20, 75, 60, 0.85, 1]], dtype=torch.float32),
+            orig_shape=(240, 320),
+        ),
+        Boxes(
+            torch.tensor([[12, 10, 102, 200, 0.15, 0], [37, 20, 77, 60, 0.80, 1]], dtype=torch.float32),
+            orig_shape=(240, 320),
+        ),
+    ]
+
+    backend = UltralyticsTrackerBackend.__new__(UltralyticsTrackerBackend)
+    backend.device = "cpu"
+    backend.conf_thresh = 0.25
+    backend.person_cls = 0
+    backend.face_cls = 1
+    backend.target_classes = [0, 1]
+    bt_cfg = IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml")))
+    backend.byte_tracker = BYTETracker(bt_cfg)
+
+    idx = {"i": 0}
+
+    class FakeYOLO:
+        def predict(self, frame, **kwargs):
+            assert kwargs["conf"] <= 0.1
+            out = [FakeResult(frames_boxes[idx["i"]])]
+            idx["i"] += 1
+            return out
+
+    backend.model = FakeYOLO()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    p1, f1 = backend.track(frame)
+    assert len(p1) == 1 and len(f1) == 1
+    p2, f2 = backend.track(frame)
+    assert len(p2) == 1 and p2[0]["track_id"] == p1[0]["track_id"]
+    assert len(f2) == 1

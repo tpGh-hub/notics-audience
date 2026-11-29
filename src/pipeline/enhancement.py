@@ -60,7 +60,8 @@ class ZeroDCENet(nn.Module):
         self.e_conv5 = nn.Conv2d(c * 2, c, 3, 1, 1)
         self.e_conv6 = nn.Conv2d(c * 2, c, 3, 1, 1)
         self.e_conv7 = nn.Conv2d(c * 2, 3 * num_iters, 3, 1, 1)
-        # Positive bias initialization ensures monotonic illumination lift even without external weights
+        # Neutral zero-weight + positive bias yields spatially uniform curve lift without random color artifacts
+        nn.init.zeros_(self.e_conv7.weight)
         nn.init.constant_(self.e_conv7.bias, 0.45)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -88,7 +89,7 @@ class ZeroDCEEnhancer:
             self.device = torch.device(device)
         self.model = ZeroDCENet().to(self.device).eval()
         if weights_path and Path(weights_path).exists():
-            state = torch.load(weights_path, map_location=self.device)
+            state = torch.load(weights_path, map_location=self.device, weights_only=True)
             self.model.load_state_dict(state, strict=False)
 
     @torch.inference_mode()
@@ -124,14 +125,13 @@ class AdaptiveEnhancer:
         return self._zero_dce
 
     def enhance(self, frame: np.ndarray) -> EnhancementResult:
+        mode = self.mode
         lum = compute_luminance(frame)
         is_dark = lum < self.dark_threshold
-        if self.mode == "off" or not is_dark:
+        if mode == "off" or not is_dark:
             return EnhancementResult(frame=frame, luminance=lum, is_low_light=is_dark, mode_used="passthrough")
 
-        active_mode = self.mode
-        if active_mode == "auto":
-            active_mode = "clahe_gamma"
+        active_mode = "clahe_gamma" if mode == "auto" else mode
 
         if active_mode == "zero_dce":
             enhanced = self._get_zero_dce().enhance(frame)
