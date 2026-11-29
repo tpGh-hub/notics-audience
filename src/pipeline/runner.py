@@ -1,0 +1,368 @@
+"""Background pipeline orchestrator connecting ingestion, vision models, ads, privacy, and DB."""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import Counter, deque
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import cv2
+import numpy as np
+
+from src.ads.catalog import AdItem, default_ad_catalog
+from src.ads.engine import AdDecisionEngine
+from src.api.schemas import (
+    AdItemSchema,
+    AdSwitchEventSchema,
+    RuntimeConfigPatch,
+    RuntimeConfigView,
+    TelemetryPayload,
+)
+from src.config import AppConfig
+from src.pipeline.demographics import DemographicEstimate, DemographicEstimator
+from src.pipeline.detector_tracker import PersonFaceTracker, TrackedPerson
+from src.pipeline.engagement import EngagementSummary, EngagementTracker
+from src.pipeline.enhancement import AdaptiveEnhancer
+from src.pipeline.ingestion import FrameSource, FrameSourceError
+from src.pipeline.privacy import PrivacyGuard
+from src.storage.db import AnalyticsDB, RollupRecord
+
+
+def _ad_to_schema(ad: AdItem) -> AdItemSchema:
+    return AdItemSchema(
+        ad_id=ad.ad_id,
+        title=ad.title,
+        segment=ad.segment,
+        media_url=ad.media_url,
+        media_type=ad.media_type,
+        tagline=ad.tagline,
+    )
+
+
+@dataclass(slots=True)
+class PipelineSnapshot:
+    jpeg_bytes: bytes | None
+    telemetry: TelemetryPayload
+
+
+class AnalyticsPipeline:
+    """Runs real-time low-light DOOH analytics purely in RAM with anonymized DB rollups."""
+
+    def __init__(
+        self,
+        cfg: AppConfig,
+        db: AnalyticsDB | None = None,
+        source_factory=None,
+        tracker=None,
+        demographics=None,
+    ) -> None:
+        self.cfg = cfg
+        self.db = db or AnalyticsDB(cfg.storage.db_path)
+        self._source_factory = source_factory or (
+            lambda src, darken: FrameSource(source=src, demo_darken_factor=darken, loop_video=True)
+        )
+        self._source: FrameSource | None = None
+
+        self.enhancer = AdaptiveEnhancer(
+            mode=cfg.enhancement.enhancer_mode,
+            dark_threshold=cfg.enhancement.dark_threshold,
+            gamma=cfg.enhancement.gamma,
+            clahe_clip_limit=cfg.enhancement.clahe_clip_limit,
+            device=cfg.detector.device,
+        )
+        self._tracker = tracker
+        self._demographics = demographics
+        self.engagement = EngagementTracker(
+            roi_norm=cfg.engagement.roi_norm,
+            lost_ttl_sec=cfg.engagement.lost_ttl_sec,
+            line_y_norm=cfg.engagement.line_y_norm,
+            min_face_attention_px=cfg.engagement.min_face_attention_px,
+        )
+        self.privacy = PrivacyGuard(
+            privacy_blur=cfg.privacy.privacy_blur,
+            blur_kernel=cfg.privacy.blur_kernel,
+        )
+        self.catalog = default_ad_catalog()
+        self.ad_engine = AdDecisionEngine(
+            catalog=self.catalog,
+            window_sec=cfg.ads.window_sec,
+            min_display_sec=cfg.ads.min_display_sec,
+            switch_margin=cfg.ads.switch_margin,
+        )
+
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._frame_idx = 0
+        self._last_flush_ts = time.monotonic()
+        self._last_flushed_visitors = 0
+        self._low_light_samples: list[int] = []
+        self._ad_history: deque[AdSwitchEventSchema] = deque(maxlen=20)
+        self._latest_jpeg: bytes | None = None
+
+        initial_ad = self.ad_engine.default_ad
+        self._latest_telemetry = TelemetryPayload(
+            timestamp_iso=datetime.now(timezone.utc).isoformat(),
+            status="idle",
+            current_ad=_ad_to_schema(initial_ad),
+            ad_reason="Awaiting video frames",
+        )
+        self._latest_summary: EngagementSummary | None = None
+        self._latest_demos: dict[int, DemographicEstimate] = {}
+        self._latest_ad_id: str = initial_ad.ad_id
+
+    def _get_tracker(self):
+        if self._tracker is None:
+            self._tracker = PersonFaceTracker(
+                weights=self.cfg.detector.weights,
+                fallback_weights=self.cfg.detector.fallback_weights,
+                device=self.cfg.detector.device,
+                conf_thresh=self.cfg.detector.conf_thresh,
+                tracker_cfg=self.cfg.detector.tracker_cfg,
+                ioa_threshold=self.cfg.detector.ioa_threshold,
+            )
+        return self._tracker
+
+    def _get_demographics(self):
+        if self._demographics is None:
+            self._demographics = DemographicEstimator(
+                model_id=self.cfg.demographics.model_id,
+                device=self.cfg.demographics.device,
+                infer_interval_frames=self.cfg.demographics.infer_interval_frames,
+                max_samples_per_id=self.cfg.demographics.max_samples_per_id,
+                min_crop_px=self.cfg.demographics.min_crop_px,
+            )
+        return self._demographics
+
+    def _ensure_source(self) -> FrameSource:
+        if self._source is None:
+            self._source = self._source_factory(
+                self.cfg.input.source,
+                self.cfg.input.demo_darken_factor,
+            )
+        return self._source
+
+    @staticmethod
+    def _annotate_preview(
+        frame: np.ndarray,
+        tracks: list[TrackedPerson],
+        demos: dict[int, DemographicEstimate],
+        summary: EngagementSummary,
+    ) -> np.ndarray:
+        for person in tracks:
+            x1, y1, x2, y2 = person.body_box
+            eng = summary.tracks.get(person.track_id)
+            attn = eng.attention if eng else False
+            color = (34, 197, 94) if attn else (245, 158, 11)
+            cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+
+            est = demos.get(person.track_id)
+            demo_str = f"{est.age_bucket} {est.gender[0].upper()}" if est else "scanning..."
+            dwell_str = f"{eng.roi_dwell_sec:.1f}s" if eng else "0.0s"
+            label = f"ID#{person.track_id} | {demo_str} | {dwell_str}"
+            cv2.putText(
+                frame,
+                label,
+                (x1, max(18, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+        return frame
+
+    def step_once(self) -> TelemetryPayload:
+        t_start = time.perf_counter()
+        now_ts = time.monotonic()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        try:
+            src = self._ensure_source()
+            raw_frame = src.read()
+        except FrameSourceError as exc:
+            with self._lock:
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={"timestamp_iso": now_iso, "status": f"source_error: {exc}"}
+                )
+                return self._latest_telemetry
+
+        if raw_frame is None:
+            with self._lock:
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={"timestamp_iso": now_iso, "status": "end_of_stream"}
+                )
+                return self._latest_telemetry
+
+        enh = self.enhancer.enhance(raw_frame)
+        lum = round(enh.luminance, 1)
+        is_low_light = enh.is_low_light
+        enh_mode_used = enh.mode_used
+        work_frame = enh.frame
+
+        tracks = self._get_tracker().update(work_frame)
+        summary = self.engagement.update(tracks, work_frame.shape[:2], now_ts=now_ts)
+        demo_est = self._get_demographics().process(work_frame, tracks, self._frame_idx)
+
+        expired = self.engagement.pop_expired_ids()
+        if expired:
+            self._get_demographics().purge_ids(expired)
+
+        decision = self.ad_engine.decide(summary, demo_est, now_ts=now_ts)
+        if decision.switched:
+            self._ad_history.appendleft(
+                AdSwitchEventSchema(
+                    timestamp_iso=now_iso,
+                    ad_id=decision.ad.ad_id,
+                    title=decision.ad.title,
+                    segment=decision.ad.segment,
+                    reason=decision.reason,
+                )
+            )
+
+        age_counts = dict(Counter(est.age_bucket for est in demo_est.values()))
+        gender_counts = dict(Counter(est.gender for est in demo_est.values()))
+
+        preview = self.privacy.apply(work_frame, tracks)
+        preview = self._annotate_preview(preview, tracks, demo_est, summary)
+        ok, buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        jpeg_bytes = buf.tobytes() if ok else None
+
+        # Explicitly release temporary frame buffers from RAM
+        del raw_frame, enh, work_frame, preview
+
+        elapsed = max(1e-4, time.perf_counter() - t_start)
+        fps = round(1.0 / elapsed, 1)
+        self._frame_idx += 1
+        self._low_light_samples.append(1 if is_low_light else 0)
+
+        with self._lock:
+            self._latest_jpeg = jpeg_bytes
+            self._latest_summary = summary
+            self._latest_demos = demo_est
+            self._latest_ad_id = decision.ad.ad_id
+            self._latest_telemetry = TelemetryPayload(
+                timestamp_iso=now_iso,
+                status="running",
+                fps=fps,
+                luminance=lum,
+                is_low_light=is_low_light,
+                enhancer_mode_used=enh_mode_used,
+                active_count=summary.active_count,
+                unique_visitors_total=summary.unique_visitors_total,
+                avg_dwell_sec=summary.avg_dwell_sec,
+                attention_rate=summary.attention_rate,
+                in_count=summary.in_count,
+                out_count=summary.out_count,
+                age_bucket_counts=age_counts,
+                gender_counts=gender_counts,
+                current_ad=_ad_to_schema(decision.ad),
+                ad_reason=decision.reason,
+                segment_scores=decision.segment_scores,
+                ad_history=list(self._ad_history),
+            )
+
+        self.flush_rollup(force=False)
+        return self._latest_telemetry
+
+    def flush_rollup(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_flush_ts) < self.cfg.storage.flush_interval_sec:
+            return
+        with self._lock:
+            if self._latest_summary is None:
+                return
+            summary = self._latest_summary
+            demos = dict(self._latest_demos)
+            ad_id = self._latest_ad_id
+            samples = list(self._low_light_samples)
+            self._low_light_samples.clear()
+            delta_visitors = max(0, summary.unique_visitors_total - self._last_flushed_visitors)
+            self._last_flushed_visitors = summary.unique_visitors_total
+            self._last_flush_ts = now
+
+        low_light_ratio = round(sum(samples) / len(samples), 3) if samples else 0.0
+        rec = RollupRecord(
+            timestamp_iso=datetime.now(timezone.utc).isoformat(),
+            active_count=summary.active_count,
+            unique_visitors_delta=delta_visitors,
+            avg_dwell_sec=summary.avg_dwell_sec,
+            attention_rate=summary.attention_rate,
+            age_bucket_counts=dict(Counter(e.age_bucket for e in demos.values())),
+            gender_counts=dict(Counter(e.gender for e in demos.values())),
+            current_ad_id=ad_id,
+            low_light_ratio=low_light_ratio,
+        )
+        self.db.insert_rollup(rec)
+
+    def get_snapshot(self) -> PipelineSnapshot:
+        with self._lock:
+            return PipelineSnapshot(jpeg_bytes=self._latest_jpeg, telemetry=self._latest_telemetry)
+
+    def get_runtime_config(self) -> RuntimeConfigView:
+        with self._lock:
+            return RuntimeConfigView(
+                source=self.cfg.input.source,
+                demo_darken_factor=self.cfg.input.demo_darken_factor,
+                enhancer_mode=self.cfg.enhancement.enhancer_mode,
+                dark_threshold=self.cfg.enhancement.dark_threshold,
+                privacy_blur=self.cfg.privacy.privacy_blur,
+                min_display_sec=self.cfg.ads.min_display_sec,
+            )
+
+    def update_config(self, patch: RuntimeConfigPatch) -> RuntimeConfigView:
+        with self._lock:
+            reopen_source = False
+            if patch.source is not None and patch.source != self.cfg.input.source:
+                self.cfg.input.source = patch.source
+                reopen_source = True
+            if patch.demo_darken_factor is not None:
+                self.cfg.input.demo_darken_factor = patch.demo_darken_factor
+                if self._source is not None:
+                    self._source.demo_darken_factor = patch.demo_darken_factor
+            if patch.enhancer_mode is not None:
+                self.cfg.enhancement.enhancer_mode = patch.enhancer_mode
+                self.enhancer.mode = patch.enhancer_mode
+            if patch.dark_threshold is not None:
+                self.cfg.enhancement.dark_threshold = patch.dark_threshold
+                self.enhancer.dark_threshold = patch.dark_threshold
+            if patch.privacy_blur is not None:
+                self.cfg.privacy.privacy_blur = patch.privacy_blur
+                self.privacy.privacy_blur = patch.privacy_blur
+            if patch.min_display_sec is not None:
+                self.cfg.ads.min_display_sec = patch.min_display_sec
+                self.ad_engine.min_display_sec = patch.min_display_sec
+
+            if reopen_source and self._source is not None:
+                self._source.release()
+                self._source = None
+        return self.get_runtime_config()
+
+    def _run_loop(self) -> None:
+        interval = 1.0 / max(1.0, self.cfg.input.target_fps)
+        while not self._stop_event.is_set():
+            t0 = time.perf_counter()
+            self.step_once()
+            dt = time.perf_counter() - t0
+            sleep_for = interval - dt
+            if sleep_for > 0:
+                self._stop_event.wait(sleep_for)
+            if self._latest_telemetry.status.startswith("source_error"):
+                self._stop_event.wait(1.0)
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run_loop, name="analytics-pipeline", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+        if self._source is not None:
+            self._source.release()
+            self._source = None

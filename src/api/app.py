@@ -1,0 +1,134 @@
+"""FastAPI application exposing REST, MJPEG stream, WebSocket telemetry, and Web UI."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from src.ads.catalog import default_ad_catalog
+from src.api.schemas import AdItemSchema, RuntimeConfigPatch, RuntimeConfigView
+from src.config import AppConfig
+from src.pipeline.runner import AnalyticsPipeline
+from src.storage.db import AnalyticsDB
+
+
+def create_app(
+    cfg: AppConfig | None = None,
+    pipeline: AnalyticsPipeline | None = None,
+    start_pipeline: bool = True,
+) -> FastAPI:
+    app_cfg = cfg or AppConfig()
+    db = AnalyticsDB(app_cfg.storage.db_path)
+    pipe = pipeline or AnalyticsPipeline(app_cfg, db=db)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if start_pipeline:
+            pipe.start()
+        try:
+            yield
+        finally:
+            if start_pipeline:
+                pipe.flush_rollup(force=True)
+                pipe.stop()
+
+    app = FastAPI(title="Low-Light Smart DOOH & People Analytics", lifespan=lifespan)
+    app.state.pipeline = pipe
+    app.state.db = db
+
+    assets_dir = Path("assets")
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    web_dir = Path("web")
+    if web_dir.exists():
+        app.mount("/static", StaticFiles(directory=str(web_dir)), name="static")
+
+    @app.get("/", response_class=HTMLResponse)
+    def index():
+        index_file = Path("web/index.html")
+        if index_file.exists():
+            return HTMLResponse(index_file.read_text(encoding="utf-8"))
+        return HTMLResponse("<h1>Smart Billboard &amp; Operator Dashboard</h1>")
+
+    @app.get("/api/health")
+    def health():
+        snap = pipe.get_snapshot()
+        return {"ok": True, "status": snap.telemetry.status}
+
+    @app.get("/api/stats")
+    def stats():
+        snap = pipe.get_snapshot()
+        return {
+            "live": snap.telemetry.model_dump(),
+            "totals": db.get_totals(),
+            "recent_rollups": [
+                {
+                    "timestamp_iso": r.timestamp_iso,
+                    "active_count": r.active_count,
+                    "unique_visitors_delta": r.unique_visitors_delta,
+                    "avg_dwell_sec": r.avg_dwell_sec,
+                    "attention_rate": r.attention_rate,
+                    "current_ad_id": r.current_ad_id,
+                    "low_light_ratio": r.low_light_ratio,
+                }
+                for r in db.get_recent_rollups(limit=30)
+            ],
+        }
+
+    @app.get("/api/ads", response_model=list[AdItemSchema])
+    def list_ads():
+        return [
+            AdItemSchema(
+                ad_id=a.ad_id,
+                title=a.title,
+                segment=a.segment,
+                media_url=a.media_url,
+                media_type=a.media_type,
+                tagline=a.tagline,
+            )
+            for a in default_ad_catalog()
+        ]
+
+    @app.get("/api/config", response_model=RuntimeConfigView)
+    def get_config():
+        return pipe.get_runtime_config()
+
+    @app.patch("/api/config", response_model=RuntimeConfigView)
+    def patch_config(patch: RuntimeConfigPatch):
+        return pipe.update_config(patch)
+
+    @app.get("/api/stream.mjpeg")
+    async def stream_mjpeg():
+        async def frame_generator():
+            while True:
+                snap = pipe.get_snapshot()
+                if snap.jpeg_bytes is not None:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + snap.jpeg_bytes + b"\r\n"
+                    )
+                await asyncio.sleep(0.05)
+
+        return StreamingResponse(
+            frame_generator(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+        )
+
+    @app.websocket("/ws/telemetry")
+    async def ws_telemetry(websocket: WebSocket):
+        await websocket.accept()
+        try:
+            while True:
+                snap = pipe.get_snapshot()
+                await websocket.send_json(snap.telemetry.model_dump())
+                await asyncio.sleep(0.25)
+        except WebSocketDisconnect:
+            return
+
+    return app
