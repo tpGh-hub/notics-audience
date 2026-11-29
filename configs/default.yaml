@@ -1,0 +1,44 @@
+input:
+  source: 0
+  demo_darken_factor: 1.0
+  target_fps: 25.0
+
+enhancement:
+  enhancer_mode: auto  # auto | clahe_gamma | zero_dce | off
+  dark_threshold: 75.0
+  gamma: 1.6
+  clahe_clip_limit: 2.5
+
+detector:
+  weights: models/yolov8x_person_face.pt
+  fallback_weights: yolov8n.pt
+  device: auto  # auto | cuda | cpu
+  conf_thresh: 0.25
+  tracker_cfg: bytetrack.yaml
+  ioa_threshold: 0.6
+
+demographics:
+  model_id: iitolstykh/mivolo_v2
+  device: auto
+  infer_interval_frames: 15
+  max_samples_per_id: 5
+  min_crop_px: 24
+
+engagement:
+  roi_norm: [0.0, 0.0, 1.0, 1.0]
+  lost_ttl_sec: 3.0
+  line_y_norm: null
+  min_face_attention_px: 16
+
+ads:
+  window_sec: 5.0
+  min_display_sec: 12.0
+  switch_margin: 1.2
+
+privacy:
+  privacy_blur: true
+  blur_kernel: 51
+
+storage:
+  db_path: data/analytics.db
+  flush_interval_sec: 10.0
