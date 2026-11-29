@@ -1,0 +1,46 @@
+import numpy as np
+from src.pipeline.detector_tracker import TrackedPerson
+from src.pipeline.engagement import EngagementTracker
+from src.pipeline.privacy import PrivacyGuard
+
+
+def test_engagement_accumulates_dwell_attention_and_expires_after_ttl():
+    tracker = EngagementTracker(roi_norm=(0.0, 0.0, 1.0, 1.0), lost_ttl_sec=3.0)
+    p1 = TrackedPerson(
+        track_id=1,
+        body_box=(20, 20, 100, 200),
+        body_conf=0.9,
+        face_box=(40, 25, 70, 60),
+        face_conf=0.9,
+    )
+    tracker.update([p1], frame_shape=(240, 320), now_ts=10.0)
+    s1 = tracker.update([p1], frame_shape=(240, 320), now_ts=12.5)
+    assert s1.unique_visitors_total == 1
+    assert s1.tracks[1].roi_dwell_sec == 2.5
+    assert s1.tracks[1].attention is True
+    assert s1.tracks[1].attention_sec == 2.5
+
+    s2 = tracker.update([], frame_shape=(240, 320), now_ts=16.0)
+    assert 1 not in s2.tracks
+    assert 1 in tracker.pop_expired_ids()
+
+
+def test_line_crossing_counts_in_and_out():
+    tracker = EngagementTracker(roi_norm=(0.0, 0.0, 1.0, 1.0), lost_ttl_sec=3.0, line_y_norm=0.5)
+    p_top = TrackedPerson(1, (40, 20, 80, 80), 0.9, None, None)
+    p_bot = TrackedPerson(1, (40, 120, 80, 180), 0.9, None, None)
+    tracker.update([p_top], frame_shape=(200, 200), now_ts=1.0)
+    s = tracker.update([p_bot], frame_shape=(200, 200), now_ts=2.0)
+    assert s.in_count == 1
+    assert s.out_count == 0
+
+
+def test_privacy_guard_blurs_face_and_upper_body_fallback():
+    frame = np.zeros((200, 200, 3), dtype=np.uint8)
+    frame[20:60, 40:80] = 255
+    p_no_face = TrackedPerson(1, (20, 10, 100, 190), 0.9, None, None)
+    guard = PrivacyGuard(privacy_blur=True, blur_kernel=31)
+    out = guard.apply(frame, [p_no_face])
+    assert out.shape == frame.shape
+    assert not np.array_equal(out[20:60, 40:80], frame[20:60, 40:80])
+    assert np.array_equal(out[120:180, 120:180], frame[120:180, 120:180])
