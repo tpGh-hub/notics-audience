@@ -19,6 +19,7 @@ from src.api.schemas import (
     RuntimeConfigPatch,
     RuntimeConfigView,
     TelemetryPayload,
+    VideoControlRequest,
 )
 from src.config import AppConfig
 from src.pipeline.demographics import DemographicEstimate, DemographicEstimator
@@ -60,8 +61,9 @@ class AnalyticsPipeline:
     ) -> None:
         self.cfg = cfg
         self.db = db or AnalyticsDB(cfg.storage.db_path)
+        self._loop_video = True
         self._source_factory = source_factory or (
-            lambda src, darken: FrameSource(source=src, demo_darken_factor=darken, loop_video=True)
+            lambda src, darken: FrameSource(source=src, demo_darken_factor=darken, loop_video=self._loop_video)
         )
         self._source: FrameSource | None = None
 
@@ -98,6 +100,8 @@ class AnalyticsPipeline:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._paused = False
+        self._playback_paused = False
+        self._playback_speed = 1.0
         self._frame_idx = 0
         self._last_flush_ts = time.monotonic()
         self._last_flushed_visitors = 0
@@ -145,21 +149,34 @@ class AnalyticsPipeline:
             self._source.release()
             self._source = None
 
-    def _read_next_frame(self) -> np.ndarray | None:
+    def _source_meta(self) -> tuple[bool, float, float, float]:
+        """Return (is_video_file, position_sec, duration_sec, fps)."""
+        if self._source is None:
+            return (False, 0.0, 0.0, self.cfg.input.target_fps)
+        is_file = bool(getattr(self._source, "is_file", False))
+        pos = float(getattr(self._source, "position_sec", 0.0))
+        dur = float(getattr(self._source, "duration_sec", 0.0))
+        fps = float(getattr(self._source, "fps", self.cfg.input.target_fps))
+        return (is_file, pos, dur, fps)
+
+    def _read_next_frame(self) -> tuple[np.ndarray | None, tuple[bool, float, float, float]]:
         with self._source_lock:
             if self._source is None:
                 self._source = self._source_factory(
                     self.cfg.input.source,
                     self.cfg.input.demo_darken_factor,
                 )
+            if hasattr(self._source, "loop_video"):
+                self._source.loop_video = self._loop_video
             try:
                 frame = self._source.read()
             except FrameSourceError:
                 self._release_source_locked()
                 raise
-            if frame is None:
+            meta = self._source_meta()
+            if frame is None and not meta[0]:
                 self._release_source_locked()
-            return frame
+            return frame, meta
 
     @staticmethod
     def _annotate_preview(
@@ -191,40 +208,15 @@ class AnalyticsPipeline:
             )
         return frame
 
-    def step_once(self) -> TelemetryPayload:
-        with self._lock:
-            if self._paused:
-                return self._latest_telemetry
-
-        t_start = time.perf_counter()
+    def _process_frame(
+        self,
+        raw_frame: np.ndarray,
+        meta: tuple[bool, float, float, float],
+        t_start: float,
+    ) -> TelemetryPayload:
         now_ts = time.monotonic()
         now_iso = datetime.now(timezone.utc).isoformat()
-
-        try:
-            raw_frame = self._read_next_frame()
-        except FrameSourceError as exc:
-            with self._lock:
-                self._latest_telemetry = self._latest_telemetry.model_copy(
-                    update={
-                        "timestamp_iso": now_iso,
-                        "status": f"source_error: {exc}",
-                        "active_count": 0,
-                        "fps": 0.0,
-                    }
-                )
-                return self._latest_telemetry
-
-        if raw_frame is None:
-            with self._lock:
-                self._latest_telemetry = self._latest_telemetry.model_copy(
-                    update={
-                        "timestamp_iso": now_iso,
-                        "status": "end_of_stream",
-                        "active_count": 0,
-                        "fps": 0.0,
-                    }
-                )
-                return self._latest_telemetry
+        is_video_file, pos_sec, dur_sec, _ = meta
 
         enh = self.enhancer.enhance(raw_frame)
         lum = round(enh.luminance, 1)
@@ -274,8 +266,8 @@ class AnalyticsPipeline:
             self._latest_ad_id = decision.ad.ad_id
             self._latest_telemetry = TelemetryPayload(
                 timestamp_iso=now_iso,
-                status="running",
-                fps=fps,
+                status="video_paused" if self._playback_paused else "running",
+                fps=0.0 if self._playback_paused else fps,
                 luminance=lum,
                 is_low_light=is_low_light,
                 enhancer_mode_used=enh_mode_used,
@@ -291,11 +283,60 @@ class AnalyticsPipeline:
                 ad_reason=decision.reason,
                 segment_scores=decision.segment_scores,
                 ad_history=list(self._ad_history),
+                is_video_file=is_video_file,
+                video_paused=self._playback_paused,
+                video_position_sec=pos_sec,
+                video_duration_sec=dur_sec,
+                playback_speed=self._playback_speed,
+                loop_video=self._loop_video,
             )
             telemetry_out = self._latest_telemetry
 
         self.flush_rollup(force=False)
         return telemetry_out
+
+    def step_once(self) -> TelemetryPayload:
+        with self._lock:
+            if self._paused or self._playback_paused:
+                return self._latest_telemetry
+
+        t_start = time.perf_counter()
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        try:
+            raw_frame, meta = self._read_next_frame()
+        except FrameSourceError as exc:
+            with self._lock:
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={
+                        "timestamp_iso": now_iso,
+                        "status": f"source_error: {exc}",
+                        "active_count": 0,
+                        "fps": 0.0,
+                    }
+                )
+                return self._latest_telemetry
+
+        if raw_frame is None:
+            is_file, pos_sec, dur_sec, _ = meta
+            with self._lock:
+                if is_file:
+                    self._playback_paused = True
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={
+                        "timestamp_iso": now_iso,
+                        "status": "end_of_stream",
+                        "active_count": 0,
+                        "fps": 0.0,
+                        "is_video_file": is_file,
+                        "video_paused": is_file,
+                        "video_position_sec": dur_sec if is_file else pos_sec,
+                        "video_duration_sec": dur_sec,
+                    }
+                )
+                return self._latest_telemetry
+
+        return self._process_frame(raw_frame, meta, t_start)
 
     def flush_rollup(self, force: bool = False) -> None:
         now = time.monotonic()
@@ -358,6 +399,14 @@ class AnalyticsPipeline:
         ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         return buf.tobytes() if ok else None
 
+    def _reset_tracking_state_locked(self) -> None:
+        self.engagement.reset()
+        if self._demographics is not None and hasattr(self._demographics, "_states"):
+            self._demographics._states.clear()
+        self._last_flushed_visitors = 0
+        self._latest_summary = None
+        self._latest_demos = {}
+
     def pause_source(self) -> TelemetryPayload:
         """Stop capturing and release the active camera/video handle immediately."""
         with self._source_lock:
@@ -365,6 +414,7 @@ class AnalyticsPipeline:
         paused_jpeg = self._make_paused_jpeg()
         with self._lock:
             self._paused = True
+            self._playback_paused = False
             self._latest_jpeg = paused_jpeg
             self._latest_telemetry = self._latest_telemetry.model_copy(
                 update={
@@ -372,9 +422,87 @@ class AnalyticsPipeline:
                     "status": "paused",
                     "active_count": 0,
                     "fps": 0.0,
+                    "is_video_file": False,
+                    "video_paused": False,
+                    "video_position_sec": 0.0,
+                    "video_duration_sec": 0.0,
                 }
             )
             return self._latest_telemetry
+
+    def control_video(self, req: VideoControlRequest) -> TelemetryPayload:
+        """Handle YouTube-style playback controls (play/pause/seek/step/speed/loop) on active video."""
+        action = req.action
+        if action == "set_speed" and req.speed is not None:
+            with self._lock:
+                self._playback_speed = float(req.speed)
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={"playback_speed": self._playback_speed}
+                )
+                return self._latest_telemetry
+
+        if action == "set_loop" and req.loop is not None:
+            with self._source_lock:
+                self._loop_video = bool(req.loop)
+                if self._source is not None and hasattr(self._source, "loop_video"):
+                    self._source.loop_video = self._loop_video
+            with self._lock:
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={"loop_video": self._loop_video}
+                )
+                return self._latest_telemetry
+
+        if action in ("play", "pause", "toggle"):
+            with self._lock:
+                new_paused = (
+                    False
+                    if action == "play"
+                    else (True if action == "pause" else not self._playback_paused)
+                )
+                was_eos = self._latest_telemetry.status == "end_of_stream"
+                self._playback_paused = new_paused
+                if not new_paused:
+                    self._paused = False
+            if not new_paused and was_eos:
+                with self._source_lock:
+                    if self._source is not None and hasattr(self._source, "seek_sec"):
+                        self._source.seek_sec(0.0)
+                with self._lock:
+                    self._reset_tracking_state_locked()
+            with self._lock:
+                self._latest_telemetry = self._latest_telemetry.model_copy(
+                    update={
+                        "timestamp_iso": datetime.now(timezone.utc).isoformat(),
+                        "video_paused": self._playback_paused,
+                        "status": "video_paused" if self._playback_paused else "running",
+                        "fps": 0.0 if self._playback_paused else self._latest_telemetry.fps,
+                    }
+                )
+                return self._latest_telemetry
+
+        # Seek / step_back / step_forward: jump and immediately analyze the target frame
+        t_start = time.perf_counter()
+        raw_frame = None
+        meta = (False, 0.0, 0.0, self.cfg.input.target_fps)
+        with self._source_lock:
+            if self._source is not None and getattr(self._source, "is_file", False):
+                if action == "seek" and req.position_sec is not None:
+                    target = req.position_sec
+                elif action == "step_back":
+                    target = self._source.position_sec - abs(req.delta_sec or 5.0)
+                else:
+                    target = self._source.position_sec + abs(req.delta_sec or 5.0)
+                self._source.seek_sec(target)
+                raw_frame = self._source.read()
+                meta = self._source_meta()
+
+        if raw_frame is None:
+            with self._lock:
+                return self._latest_telemetry
+
+        with self._lock:
+            self._reset_tracking_state_locked()
+        return self._process_frame(raw_frame, meta, t_start)
 
     def update_config(self, patch: RuntimeConfigPatch) -> RuntimeConfigView:
         new_source = None
@@ -396,13 +524,9 @@ class AnalyticsPipeline:
         with self._lock:
             if patch.source is not None:
                 self._paused = False
+                self._playback_paused = False
             if new_source is not None:
-                self.engagement.reset()
-                if self._demographics is not None and hasattr(self._demographics, "_states"):
-                    self._demographics._states.clear()
-                self._last_flushed_visitors = 0
-                self._latest_summary = None
-                self._latest_demos = {}
+                self._reset_tracking_state_locked()
                 self._latest_jpeg = None
             if patch.source is not None:
                 self.cfg.input.source = patch.source
@@ -423,7 +547,6 @@ class AnalyticsPipeline:
         return self.get_runtime_config()
 
     def _run_loop(self) -> None:
-        interval = 1.0 / max(1.0, self.cfg.input.target_fps)
         try:
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
@@ -441,12 +564,17 @@ class AnalyticsPipeline:
                         )
                     self._stop_event.wait(1.0)
                     continue
-                if telemetry.status == "paused":
-                    self._stop_event.wait(0.25)
+                if telemetry.status in ("paused", "video_paused"):
+                    self._stop_event.wait(0.15)
                     continue
                 if telemetry.status == "end_of_stream" or telemetry.status.startswith("source_error"):
                     self._stop_event.wait(1.0)
                     continue
+
+                with self._source_lock:
+                    is_file, _, _, src_fps = self._source_meta()
+                base_fps = src_fps if is_file else self.cfg.input.target_fps
+                interval = 1.0 / max(1.0, base_fps * self._playback_speed)
                 dt = time.perf_counter() - t0
                 sleep_for = interval - dt
                 if sleep_for > 0:

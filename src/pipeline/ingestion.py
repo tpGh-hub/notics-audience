@@ -1,4 +1,4 @@
-"""RAM-only video/webcam ingestion and optional synthetic demo darkener."""
+"""RAM-only video/webcam ingestion, seeking metadata, and optional synthetic demo darkener."""
 
 from __future__ import annotations
 
@@ -36,9 +36,11 @@ class FrameSource:
         self.max_consecutive_failures = max_consecutive_failures
         self._frames_read = 0
         self._consecutive_failures = 0
-        self._is_file = isinstance(source, str) and not str(source).startswith(("rtsp://", "http://", "https://"))
+        self.is_file = isinstance(source, str) and not str(source).startswith(
+            ("rtsp://", "http://", "https://")
+        )
 
-        if self._is_file and not Path(str(source)).is_file():
+        if self.is_file and not Path(str(source)).is_file():
             raise FrameSourceError(f"Video file does not exist: {source}")
 
         self._cap = cv2.VideoCapture(source)
@@ -46,18 +48,49 @@ class FrameSource:
             self._cap.release()
             raise FrameSourceError(f"Unable to open video source: {source}")
 
+        raw_fps = float(self._cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        self.fps = raw_fps if raw_fps > 0.5 and raw_fps <= 240.0 else 25.0
+        self.total_frames = (
+            max(0, int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)) if self.is_file else 0
+        )
+        self._current_frame_pos = 0
+
+    @property
+    def duration_sec(self) -> float:
+        if not self.is_file or self.total_frames <= 0:
+            return 0.0
+        return round(self.total_frames / self.fps, 2)
+
+    @property
+    def position_sec(self) -> float:
+        if not self.is_file or self.total_frames <= 0:
+            return 0.0
+        return round(min(self.duration_sec, self._current_frame_pos / self.fps), 2)
+
+    def seek_sec(self, target_sec: float) -> float:
+        """Seek a video file to target_sec and return the clamped position in seconds."""
+        if not self.is_file or self.total_frames <= 0:
+            return 0.0
+        max_sec = max(0.0, (self.total_frames - 1) / self.fps)
+        clamped = max(0.0, min(max_sec, float(target_sec)))
+        target_frame = max(0, min(self.total_frames - 1, int(round(clamped * self.fps))))
+        self._cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
+        self._current_frame_pos = target_frame
+        return self.position_sec
+
     def read(self) -> np.ndarray | None:
         """Read next frame into RAM, applying synthetic darkener if configured."""
         ok, frame = self._cap.read()
         if not ok or frame is None:
-            if self._is_file and self._frames_read == 0:
+            if self.is_file and self._frames_read == 0:
                 raise FrameSourceError(f"Corrupt or empty video file: {self.source}")
-            if self._is_file and self.loop_video:
+            if self.is_file and self.loop_video:
                 self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                self._current_frame_pos = 0
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
                     raise FrameSourceError(f"Unable to loop video source: {self.source}")
-            elif not self._is_file:
+            elif not self.is_file:
                 self._consecutive_failures += 1
                 if self._consecutive_failures >= self.max_consecutive_failures:
                     raise FrameSourceError(f"Stream disconnected: {self.source}")
@@ -67,6 +100,8 @@ class FrameSource:
 
         self._consecutive_failures = 0
         self._frames_read += 1
+        pos_prop = int(self._cap.get(cv2.CAP_PROP_POS_FRAMES) or 0)
+        self._current_frame_pos = pos_prop if pos_prop > 0 else (self._current_frame_pos + 1)
         if self.demo_darken_factor < 0.999:
             frame = apply_demo_darkener(frame, self.demo_darken_factor)
         return frame

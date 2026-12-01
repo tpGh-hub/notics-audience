@@ -190,3 +190,63 @@ def test_stop_source_releases_capture_and_sets_paused_status(tmp_path):
     t3 = pipe.step_once()
     assert t3.status == "running"
     pipe.stop()
+
+
+def test_video_control_play_pause_seek_speed_and_loop(tmp_path):
+    import cv2
+    import numpy as np
+    from src.pipeline.runner import AnalyticsPipeline
+
+    video_path = tmp_path / "player.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+    for i in range(40):
+        writer.write(np.full((120, 160, 3), 20 + i * 4, dtype=np.uint8))
+    writer.release()
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    cfg = AppConfig()
+    cfg.input.source = str(video_path)
+    cfg.storage.db_path = str(tmp_path / "player.db")
+    pipe = AnalyticsPipeline(cfg, tracker=StubTracker(), demographics=StubDemo())
+    app = create_app(cfg=cfg, pipeline=pipe, start_pipeline=False)
+    client = TestClient(app)
+
+    t0 = pipe.step_once()
+    assert t0.is_video_file is True
+    assert t0.video_duration_sec >= 3.5
+
+    # Pause video (keeps source open, sets video_paused=True)
+    r_pause = client.post("/api/video/control", json={"action": "pause"})
+    assert r_pause.status_code == 200
+    assert r_pause.json()["video_paused"] is True
+
+    # Seek while paused renders the target frame immediately
+    r_seek = client.post("/api/video/control", json={"action": "seek", "position_sec": 2.5})
+    assert r_seek.status_code == 200
+    assert r_seek.json()["video_position_sec"] >= 2.3
+    assert r_seek.json()["video_paused"] is True
+
+    # Speed & loop updates
+    r_spd = client.post("/api/video/control", json={"action": "set_speed", "speed": 2.0})
+    assert r_spd.status_code == 200
+    assert r_spd.json()["playback_speed"] == 2.0
+
+    r_loop = client.post("/api/video/control", json={"action": "set_loop", "loop": False})
+    assert r_loop.status_code == 200
+    assert r_loop.json()["loop_video"] is False
+
+    # Play resumes
+    r_play = client.post("/api/video/control", json={"action": "play"})
+    assert r_play.status_code == 200
+    assert r_play.json()["video_paused"] is False
+    pipe.stop()

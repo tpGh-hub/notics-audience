@@ -73,6 +73,67 @@ const ctrlDarken = document.getElementById("ctrl-darken");
 const ctrlCooldown = document.getElementById("ctrl-cooldown");
 const ctrlUpload = document.getElementById("ctrl-upload");
 const ctrlSourceUrl = document.getElementById("ctrl-source-url");
+const playerBar = document.getElementById("video-player-bar");
+const seekSlider = document.getElementById("video-seek");
+const btnPlayPause = document.getElementById("btn-play-pause");
+const videoTimeEl = document.getElementById("video-time");
+const ctrlSpeed = document.getElementById("ctrl-speed");
+const ctrlLoop = document.getElementById("ctrl-loop");
+
+let isDraggingSeek = false;
+let currentIsVideoFile = false;
+
+function formatTime(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+async function sendVideoControl(payload) {
+  try {
+    const res = await fetch("/api/video/control", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const telemetry = await res.json();
+      updateTelemetry(telemetry);
+    }
+  } catch (err) {
+    console.error("Video control failed", err);
+  }
+}
+
+seekSlider.addEventListener("pointerdown", () => { isDraggingSeek = true; });
+seekSlider.addEventListener("input", () => {
+  isDraggingSeek = true;
+  videoTimeEl.textContent = `${formatTime(seekSlider.value)} / ${formatTime(seekSlider.max)}`;
+});
+seekSlider.addEventListener("change", async () => {
+  await sendVideoControl({ action: "seek", position_sec: Number(seekSlider.value) });
+  isDraggingSeek = false;
+});
+
+btnPlayPause.addEventListener("click", () => sendVideoControl({ action: "toggle" }));
+document.getElementById("btn-back-5").addEventListener("click", () =>
+  sendVideoControl({ action: "step_back", delta_sec: 5.0 })
+);
+document.getElementById("btn-fwd-5").addEventListener("click", () =>
+  sendVideoControl({ action: "step_forward", delta_sec: 5.0 })
+);
+ctrlSpeed.addEventListener("change", () =>
+  sendVideoControl({ action: "set_speed", speed: Number(ctrlSpeed.value) })
+);
+ctrlLoop.addEventListener("change", () =>
+  sendVideoControl({ action: "set_loop", loop: ctrlLoop.checked })
+);
+document.getElementById("stream-frame").addEventListener("click", () => {
+  if (currentIsVideoFile) {
+    sendVideoControl({ action: "toggle" });
+  }
+});
 
 ctrlPrivacy.addEventListener("change", () => patchConfig({ privacy_blur: ctrlPrivacy.checked }));
 ctrlEnhancer.addEventListener("change", () => patchConfig({ enhancer_mode: ctrlEnhancer.value }));
@@ -165,6 +226,25 @@ function renderBars(containerId, counts, keys) {
 }
 
 function updateTelemetry(t) {
+  currentIsVideoFile = Boolean(t.is_video_file);
+  playerBar.classList.toggle("hidden", !currentIsVideoFile);
+  if (currentIsVideoFile) {
+    const dur = Math.max(0, Number(t.video_duration_sec) || 0);
+    const pos = Math.max(0, Math.min(dur, Number(t.video_position_sec) || 0));
+    seekSlider.max = dur > 0 ? dur.toFixed(1) : "1";
+    if (!isDraggingSeek) {
+      seekSlider.value = pos.toFixed(1);
+      videoTimeEl.textContent = `${formatTime(pos)} / ${formatTime(dur)}`;
+    }
+    btnPlayPause.textContent = t.video_paused || t.status === "end_of_stream" ? "Play" : "Pause";
+    if (t.playback_speed !== undefined) {
+      ctrlSpeed.value = String(t.playback_speed);
+    }
+    if (t.loop_video !== undefined) {
+      ctrlLoop.checked = Boolean(t.loop_video);
+    }
+  }
+
   document.getElementById("pipeline-status").textContent = `status: ${t.status} · ${t.fps} FPS`;
   document.getElementById("kpi-active").textContent = t.active_count;
   document.getElementById("kpi-unique").textContent = t.unique_visitors_total;

@@ -59,3 +59,24 @@ def test_corrupt_video_file_raises_frame_source_error_on_read(tmp_path):
     with pytest.raises(FrameSourceError):
         with FrameSource(source=str(bad_file)) as src:
             src.read()
+
+
+def test_frame_source_reports_duration_and_seeks_accurately(tmp_path):
+    import cv2
+
+    video_path = tmp_path / "seek_test.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+    for i in range(30):
+        # Distinct brightness per frame so we can verify seek position
+        writer.write(np.full((120, 160, 3), min(250, i * 8), dtype=np.uint8))
+    writer.release()
+
+    with FrameSource(source=str(video_path), loop_video=False) as src:
+        assert src.is_file is True
+        assert src.total_frames == 30
+        assert abs(src.duration_sec - 3.0) < 0.2
+        pos = src.seek_sec(2.0)
+        assert pos >= 1.8
+        frame = src.read()
+        assert frame is not None
+        assert compute_luminance(frame) > 120.0

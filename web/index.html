@@ -52,8 +52,35 @@
           </div>
           <p class="source-feedback" id="source-feedback"></p>
 
-          <div class="stream-frame">
+          <div class="stream-frame" id="stream-frame">
             <img id="mjpeg-stream" alt="Live Privacy Preview" />
+          </div>
+
+          <div id="video-player-bar" class="video-player-bar hidden">
+            <input type="range" id="video-seek" class="seek-slider" min="0" max="100" step="0.1" value="0" />
+            <div class="player-row">
+              <div class="player-left">
+                <button type="button" id="btn-play-pause" class="player-btn">Pause</button>
+                <button type="button" id="btn-back-5" class="player-btn">-5s</button>
+                <button type="button" id="btn-fwd-5" class="player-btn">+5s</button>
+                <span id="video-time" class="video-time">00:00 / 00:00</span>
+              </div>
+              <div class="player-right">
+                <label class="speed-label">
+                  Speed
+                  <select id="ctrl-speed">
+                    <option value="0.5">0.5x</option>
+                    <option value="1" selected>1x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2x</option>
+                  </select>
+                </label>
+                <label class="loop-label">
+                  <input type="checkbox" id="ctrl-loop" checked />
+                  Loop
+                </label>
+              </div>
+            </div>
           </div>
 
           <div class="controls-grid">

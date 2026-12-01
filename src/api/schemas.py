@@ -44,6 +44,31 @@ class TelemetryPayload(BaseModel):
     ad_reason: str = ""
     segment_scores: dict[str, float] = Field(default_factory=dict)
     ad_history: list[AdSwitchEventSchema] = Field(default_factory=list)
+    is_video_file: bool = False
+    video_paused: bool = False
+    video_position_sec: float = 0.0
+    video_duration_sec: float = 0.0
+    playback_speed: float = 1.0
+    loop_video: bool = True
+
+
+class VideoControlRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal[
+        "play",
+        "pause",
+        "toggle",
+        "seek",
+        "step_back",
+        "step_forward",
+        "set_speed",
+        "set_loop",
+    ]
+    position_sec: float | None = Field(default=None, ge=0.0)
+    delta_sec: float | None = None
+    speed: float | None = Field(default=None, ge=0.25, le=4.0)
+    loop: bool | None = None
 
 
 class RuntimeConfigView(BaseModel):

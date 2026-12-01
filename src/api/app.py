@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.ads.catalog import default_ad_catalog
-from src.api.schemas import AdItemSchema, RuntimeConfigPatch, RuntimeConfigView
+from src.api.schemas import AdItemSchema, RuntimeConfigPatch, RuntimeConfigView, VideoControlRequest
 from src.config import AppConfig
 from src.pipeline.ingestion import FrameSourceError
 from src.pipeline.runner import AnalyticsPipeline
@@ -145,6 +145,10 @@ def create_app(
     def stop_source():
         telemetry = pipe.pause_source()
         return {"ok": True, "status": telemetry.status}
+
+    @app.post("/api/video/control")
+    def video_control(req: VideoControlRequest):
+        return pipe.control_video(req).model_dump()
 
     @app.get("/api/stream.mjpeg")
     async def stream_mjpeg():
