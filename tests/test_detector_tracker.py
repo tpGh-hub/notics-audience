@@ -143,3 +143,15 @@ def test_detector_config_default_track_buffer():
 
     cfg = DetectorConfig()
     assert cfg.track_buffer == 60
+
+
+def test_precision_kwargs_uses_quantize_fp16_on_cuda():
+    from src.pipeline.detector_tracker import UltralyticsTrackerBackend
+
+    b = UltralyticsTrackerBackend.__new__(UltralyticsTrackerBackend)
+    b.device = "cuda"
+    b._supports_quantize = True
+    assert b._precision_kwargs() == {"quantize": "fp16"}
+
+    b.device = "cpu"
+    assert b._precision_kwargs() == {}

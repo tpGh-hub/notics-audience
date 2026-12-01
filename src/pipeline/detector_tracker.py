@@ -192,6 +192,7 @@ class UltralyticsTrackerBackend:
         track_buffer: int = 60,
     ) -> None:
         from ultralytics import YOLO
+        from ultralytics.cfg import DEFAULT_CFG_DICT
         from ultralytics.trackers.bot_sort import BOTSORT
         from ultralytics.trackers.byte_tracker import BYTETracker
         from ultralytics.utils import IterableSimpleNamespace, YAML
@@ -202,6 +203,7 @@ class UltralyticsTrackerBackend:
         else:
             self.device = device
         self.conf_thresh = conf_thresh
+        self._supports_quantize = "quantize" in DEFAULT_CFG_DICT
 
         resolved_weights = self._resolve_weights(weights, fallback_weights)
         self.model = YOLO(resolved_weights)
@@ -241,6 +243,13 @@ class UltralyticsTrackerBackend:
             )
             return fallback_weights
 
+    def _precision_kwargs(self) -> dict:
+        if self.device == "cpu":
+            return {}
+        if getattr(self, "_supports_quantize", True):
+            return {"quantize": "fp16"}
+        return {"half": True}
+
     def track(self, frame: np.ndarray) -> tuple[list[dict], list[tuple[Box, float]]]:
         h, w = frame.shape[:2]
         low_conf = min(self.conf_thresh, 0.1)
@@ -249,8 +258,8 @@ class UltralyticsTrackerBackend:
             conf=low_conf,
             classes=self.target_classes,
             device=self.device,
-            half=(self.device != "cpu"),
             verbose=False,
+            **self._precision_kwargs(),
         )
         persons: list[dict] = []
         faces: list[tuple[Box, float]] = []
