@@ -179,7 +179,22 @@ class AnalyticsPipeline:
             return frame, meta
 
     @staticmethod
+    def format_track_label(
+        person: TrackedPerson,
+        est: DemographicEstimate | None,
+        eng,
+    ) -> str:
+        demo_str = (
+            f"{est.age_bucket} (~{round(est.age)}y) {est.gender[0].upper()}"
+            if est is not None
+            else "scanning..."
+        )
+        dwell_str = f"{eng.roi_dwell_sec:.1f}s" if eng is not None else "0.0s"
+        return f"ID#{person.track_id} | {demo_str} | {dwell_str}"
+
+    @classmethod
     def _annotate_preview(
+        cls,
         frame: np.ndarray,
         tracks: list[TrackedPerson],
         demos: dict[int, DemographicEstimate],
@@ -192,10 +207,7 @@ class AnalyticsPipeline:
             color = (34, 197, 94) if attn else (245, 158, 11)
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
 
-            est = demos.get(person.track_id)
-            demo_str = f"{est.age_bucket} {est.gender[0].upper()}" if est else "scanning..."
-            dwell_str = f"{eng.roi_dwell_sec:.1f}s" if eng else "0.0s"
-            label = f"ID#{person.track_id} | {demo_str} | {dwell_str}"
+            label = cls.format_track_label(person, demos.get(person.track_id), eng)
             cv2.putText(
                 frame,
                 label,

@@ -125,3 +125,73 @@ def test_quality_weighted_voting_prefers_centered_face_over_edge_truncated_body(
     assert res[1].gender == "female"
     assert res[1].age == 24.0
     assert res[1].age_bucket == "young_adult"
+
+
+def test_top_k_quality_replacement_upgrades_blurry_early_samples():
+    class UpgradeBackend:
+        def __init__(self):
+            self.calls = 0
+
+        def predict_batch(self, face_crops, body_crops):
+            self.calls += 1
+            if face_crops[0] is None:
+                return [(45.0, "male")]
+            return [(24.0, "female")]
+
+    backend = UpgradeBackend()
+    est = DemographicEstimator(
+        infer_interval_frames=5,
+        max_samples_per_id=2,
+        min_crop_px=20,
+        backend=backend,
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    # Paint sharp textured face/body patch in center so centered crop has much higher quality weight
+    rng = np.random.default_rng(7)
+    frame[30:220, 100:200] = rng.integers(0, 255, size=(190, 100, 3), dtype=np.uint8)
+
+    # First 2 samples: edge-truncated body-only (flat dark region on left edge)
+    early = TrackedPerson(1, (0, 0, 60, 120), 0.85, None, None)
+    est.process(frame, [early], frame_idx=0)
+    r_early = est.process(frame, [early], frame_idx=5)
+    assert r_early[1].gender == "male"
+    assert r_early[1].age_bucket == "adult"
+
+    # Later frames: person moves to center with sharp face -> replaces BOTH weak early samples
+    clear = TrackedPerson(1, (100, 30, 200, 220), 0.95, (125, 40, 175, 90), 0.95)
+    est.process(frame, [clear], frame_idx=10)
+    r_upgraded = est.process(frame, [clear], frame_idx=15)
+    assert r_upgraded[1].gender == "female"
+    assert r_upgraded[1].age_bucket == "young_adult"
+    assert r_upgraded[1].used_face is True
+
+    # Subsequent frame at same quality should NOT trigger extra model calls
+    calls_before = backend.calls
+    est.process(frame, [clear], frame_idx=30)
+    assert backend.calls == calls_before
+
+
+def test_bucket_boundary_hysteresis_prevents_flip_flop_around_31():
+    class BoundaryBackend:
+        def __init__(self):
+            self.step = 0
+
+        def predict_batch(self, face_crops, body_crops):
+            self.step += 1
+            if self.step == 1:
+                return [(29.5, "female")]
+            return [(32.2, "female")]  # pulls weighted median slightly past 31.0 (to ~31.3)
+
+    est = DemographicEstimator(
+        infer_interval_frames=5,
+        max_samples_per_id=2,
+        min_crop_px=20,
+        backend=BoundaryBackend(),
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    person = TrackedPerson(1, (100, 30, 200, 220), 0.95, (125, 40, 175, 90), 0.95)
+    r1 = est.process(frame, [person], frame_idx=0)
+    assert r1[1].age_bucket == "young_adult"
+
+    r2 = est.process(frame, [person], frame_idx=5)
+    assert r2[1].age_bucket == "young_adult"

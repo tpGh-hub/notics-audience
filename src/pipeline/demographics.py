@@ -25,6 +25,28 @@ def age_to_bucket(age: float) -> str:
     return "senior"
 
 
+_BUCKET_BOUNDS: dict[str, tuple[float, float]] = {
+    "child": (-1e9, 13.0),
+    "teen": (13.0, 18.0),
+    "young_adult": (18.0, 31.0),
+    "adult": (31.0, 51.0),
+    "senior": (51.0, 1e9),
+}
+
+
+def _resolve_bucket_with_hysteresis(
+    age: float,
+    prev_bucket: str | None,
+    margin: float = 1.5,
+) -> str:
+    """Keep previous bucket within +-margin of its boundary to prevent boundary jitter."""
+    if prev_bucket in _BUCKET_BOUNDS:
+        low, high = _BUCKET_BOUNDS[prev_bucket]
+        if (low - margin) <= age < (high + margin):
+            return prev_bucket
+    return age_to_bucket(age)
+
+
 def _weighted_median(samples: list[tuple[float, float]]) -> float:
     """Return weighted median of (value, weight) pairs."""
     ordered = sorted(samples, key=lambda s: s[0])
@@ -33,8 +55,10 @@ def _weighted_median(samples: list[tuple[float, float]]) -> float:
         return ordered[len(ordered) // 2][0]
     acc = 0.0
     half = total_w * 0.5
-    for val, w in ordered:
+    for idx, (val, w) in enumerate(ordered):
         acc += w
+        if abs(acc - half) < 1e-9 and idx + 1 < len(ordered):
+            return (val + ordered[idx + 1][0]) * 0.5
         if acc >= half:
             return val
     return ordered[-1][0]
@@ -51,8 +75,8 @@ class DemographicEstimate:
 
 @dataclass(slots=True)
 class _IdVoteState:
-    age_samples: list[tuple[float, float]] = field(default_factory=list)
-    gender_weights: dict[str, float] = field(default_factory=dict)
+    samples: list[tuple[float, str, float]] = field(default_factory=list)
+    current_bucket: str | None = None
     last_infer_frame: int = -10_000
     had_face_sample: bool = False
 
@@ -236,11 +260,8 @@ class DemographicEstimator:
 
         for person in tracks:
             st = self._states.setdefault(person.track_id, _IdVoteState())
-            if len(st.age_samples) >= self.max_samples_per_id:
-                continue
-
             has_face = person.face_box is not None
-            due_initial = len(st.age_samples) == 0
+            due_initial = len(st.samples) == 0
             due_interval = (frame_idx - st.last_infer_frame) >= self.infer_interval_frames
             due_new_face = has_face and not st.had_face_sample
 
@@ -257,6 +278,12 @@ class DemographicEstimator:
             )
 
             sample_w = self._compute_sample_weight(frame.shape[:2], person, face_crop, body_crop)
+            if len(st.samples) >= self.max_samples_per_id:
+                min_kept_w = min(s[2] for s in st.samples)
+                if not due_new_face and sample_w <= min_kept_w * 1.15:
+                    st.last_infer_frame = frame_idx
+                    continue
+
             pending_ids.append(person.track_id)
             pending_bodies.append(body_crop)
             pending_faces.append(face_crop)
@@ -270,8 +297,10 @@ class DemographicEstimator:
                 pending_ids, pending_has_face, pending_weights, preds
             ):
                 st = self._states[tid]
-                st.age_samples.append((float(age_val), sample_w))
-                st.gender_weights[gender_val] = st.gender_weights.get(gender_val, 0.0) + sample_w
+                st.samples.append((float(age_val), gender_val, sample_w))
+                if len(st.samples) > self.max_samples_per_id:
+                    st.samples.sort(key=lambda s: s[2], reverse=True)
+                    st.samples = st.samples[: self.max_samples_per_id]
                 st.last_infer_frame = frame_idx
                 if has_face:
                     st.had_face_sample = True
@@ -279,15 +308,20 @@ class DemographicEstimator:
         estimates: dict[int, DemographicEstimate] = {}
         for person in tracks:
             st = self._states.get(person.track_id)
-            if st is None or not st.age_samples:
+            if st is None or not st.samples:
                 continue
-            med_age = _weighted_median(st.age_samples)
-            top_gender = max(st.gender_weights.items(), key=lambda kv: kv[1])[0]
+            med_age = _weighted_median([(s[0], s[2]) for s in st.samples])
+            gender_weights: dict[str, float] = {}
+            for _, g_label, w in st.samples:
+                gender_weights[g_label] = gender_weights.get(g_label, 0.0) + w
+            top_gender = max(gender_weights.items(), key=lambda kv: kv[1])[0]
+            bucket = _resolve_bucket_with_hysteresis(med_age, st.current_bucket)
+            st.current_bucket = bucket
             estimates[person.track_id] = DemographicEstimate(
                 age=round(med_age, 1),
-                age_bucket=age_to_bucket(med_age),
+                age_bucket=bucket,
                 gender=top_gender,
-                sample_count=len(st.age_samples),
+                sample_count=len(st.samples),
                 used_face=st.had_face_sample,
             )
         return estimates

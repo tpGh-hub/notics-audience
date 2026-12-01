@@ -57,3 +57,20 @@ def test_ui_serves_dual_view_html(tmp_path):
     assert "Smart Billboard" in resp.text
     assert "Operator Dashboard" in resp.text
     assert "/static/app.js" in resp.text
+
+
+def test_preview_annotation_includes_estimated_age():
+    import numpy as np
+    from src.pipeline.engagement import EngagementSummary, TrackEngagement
+    from src.pipeline.runner import AnalyticsPipeline
+
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    tracks = [TrackedPerson(1, (50, 30, 150, 210), 0.9, (80, 40, 120, 80), 0.9)]
+    demos = {1: DemographicEstimate(26.4, "young_adult", "female", 2, True)}
+    summary = EngagementSummary(
+        1, 1, 3.0, 1.0, 0, 0,
+        {1: TrackEngagement(1, 0.0, 3.0, 3.0, True, 3.0, True)},
+    )
+    label = AnalyticsPipeline.format_track_label(tracks[0], demos[1], summary.tracks[1])
+    assert "(~26y)" in label
+    assert "young_adult" in label
