@@ -355,6 +355,14 @@ class AnalyticsPipeline:
                 self._source.demo_darken_factor = patch.demo_darken_factor
 
         with self._lock:
+            if new_source is not None:
+                self.engagement.reset()
+                if self._demographics is not None and hasattr(self._demographics, "_states"):
+                    self._demographics._states.clear()
+                self._last_flushed_visitors = 0
+                self._latest_summary = None
+                self._latest_demos = {}
+                self._latest_jpeg = None
             if patch.source is not None:
                 self.cfg.input.source = patch.source
             if patch.demo_darken_factor is not None:
@@ -378,7 +386,20 @@ class AnalyticsPipeline:
         try:
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
-                telemetry = self.step_once()
+                try:
+                    telemetry = self.step_once()
+                except Exception as exc:
+                    with self._lock:
+                        self._latest_telemetry = self._latest_telemetry.model_copy(
+                            update={
+                                "timestamp_iso": datetime.now(timezone.utc).isoformat(),
+                                "status": f"pipeline_error: {exc}",
+                                "active_count": 0,
+                                "fps": 0.0,
+                            }
+                        )
+                    self._stop_event.wait(1.0)
+                    continue
                 if telemetry.status == "end_of_stream" or telemetry.status.startswith("source_error"):
                     self._stop_event.wait(1.0)
                     continue

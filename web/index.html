@@ -36,8 +36,23 @@
             <h2>Live Anonymized Edge Preview</h2>
             <span class="meta-text" id="pipeline-status">status: idle · -- FPS</span>
           </div>
+
+          <div class="source-bar">
+            <button type="button" id="btn-webcam" class="secondary-btn">Use Live Webcam (0)</button>
+            <label class="upload-label">
+              <input type="file" id="ctrl-upload" accept=".mp4,.avi,.mov,.mkv,.webm" />
+              <span id="upload-filename">Choose video (.mp4)...</span>
+            </label>
+            <button type="button" id="btn-upload" class="primary-btn small-btn">Upload &amp; Analyze</button>
+          </div>
+          <div class="source-url-row">
+            <input type="text" id="ctrl-source-url" placeholder="Or enter RTSP / HTTP / local video path..." />
+            <button type="button" id="btn-apply-source" class="secondary-btn small-btn">Apply Source</button>
+          </div>
+          <p class="source-feedback" id="source-feedback"></p>
+
           <div class="stream-frame">
-            <img id="mjpeg-stream" src="/api/stream.mjpeg" alt="Live Privacy Preview" />
+            <img id="mjpeg-stream" alt="Live Privacy Preview" />
           </div>
 
           <div class="controls-grid">

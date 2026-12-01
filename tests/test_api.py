@@ -86,3 +86,50 @@ def test_concurrent_step_and_source_switch_plus_eos_reset(tmp_path):
         f1.result()
         f2.result()
     pipe.stop()
+
+
+def test_upload_video_switches_source_and_rejects_bad_extensions(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from src.pipeline.runner import AnalyticsPipeline
+
+    video_path = tmp_path / "sample.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+    for _ in range(3):
+        writer.write(np.full((120, 160, 3), 40, dtype=np.uint8))
+    writer.release()
+
+    monkeypatch.chdir(tmp_path)
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "up.db")
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    pipe = AnalyticsPipeline(cfg, tracker=StubTracker(), demographics=StubDemo())
+    app = create_app(cfg=cfg, pipeline=pipe, start_pipeline=False)
+    client = TestClient(app)
+
+    bad = client.post(
+        "/api/upload-video",
+        files={"file": ("malware.exe", b"not a video", "application/octet-stream")},
+    )
+    assert bad.status_code == 422
+
+    ok = client.post(
+        "/api/upload-video",
+        files={"file": ("crowd_night.mp4", video_path.read_bytes(), "video/mp4")},
+    )
+    assert ok.status_code == 200
+    data = ok.json()
+    assert data["filename"] == "crowd_night.mp4"
+    assert "uploads" in data["source"]
+    pipe.stop()

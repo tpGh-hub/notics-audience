@@ -24,6 +24,20 @@ document.getElementById("btn-fullscreen").addEventListener("click", () => {
   }
 });
 
+const sourceFeedback = document.getElementById("source-feedback");
+function setSourceFeedback(msg, isError = false) {
+  sourceFeedback.textContent = msg;
+  sourceFeedback.classList.toggle("error", isError);
+}
+
+const mjpegImg = document.getElementById("mjpeg-stream");
+function attachMjpegStream() {
+  mjpegImg.src = `/api/stream.mjpeg?t=${Date.now()}`;
+}
+mjpegImg.addEventListener("error", () => {
+  setTimeout(attachMjpegStream, 1500);
+});
+
 async function patchConfig(body) {
   try {
     const res = await fetch("/api/config", {
@@ -34,9 +48,17 @@ async function patchConfig(body) {
     if (res.ok) {
       const cfg = await res.json();
       updatePrivacyPill(cfg.privacy_blur);
+      setSourceFeedback(`Active source: ${cfg.source}`);
+      return true;
     }
+    const errBody = await res.json().catch(() => ({}));
+    setSourceFeedback(errBody.detail || `Config rejected (HTTP ${res.status})`, true);
+    await initConfig();
+    return false;
   } catch (err) {
     console.error("Config update failed", err);
+    setSourceFeedback("Network error updating config", true);
+    return false;
   }
 }
 
@@ -49,6 +71,8 @@ const ctrlPrivacy = document.getElementById("ctrl-privacy");
 const ctrlEnhancer = document.getElementById("ctrl-enhancer");
 const ctrlDarken = document.getElementById("ctrl-darken");
 const ctrlCooldown = document.getElementById("ctrl-cooldown");
+const ctrlUpload = document.getElementById("ctrl-upload");
+const ctrlSourceUrl = document.getElementById("ctrl-source-url");
 
 ctrlPrivacy.addEventListener("change", () => patchConfig({ privacy_blur: ctrlPrivacy.checked }));
 ctrlEnhancer.addEventListener("change", () => patchConfig({ enhancer_mode: ctrlEnhancer.value }));
@@ -57,6 +81,57 @@ ctrlDarken.addEventListener("input", () => {
 });
 ctrlDarken.addEventListener("change", () => patchConfig({ demo_darken_factor: Number(ctrlDarken.value) }));
 ctrlCooldown.addEventListener("change", () => patchConfig({ min_display_sec: Number(ctrlCooldown.value) }));
+
+ctrlUpload.addEventListener("change", () => {
+  const file = ctrlUpload.files?.[0];
+  document.getElementById("upload-filename").textContent = file ? file.name : "Choose video (.mp4)...";
+});
+
+document.getElementById("btn-webcam").addEventListener("click", async () => {
+  setSourceFeedback("Switching to Live Webcam (0)...");
+  if (await patchConfig({ source: 0 })) {
+    attachMjpegStream();
+  }
+});
+
+document.getElementById("btn-apply-source").addEventListener("click", async () => {
+  const raw = ctrlSourceUrl.value.trim();
+  if (!raw) {
+    setSourceFeedback("Enter a video path, RTSP/HTTP URL, or webcam index.", true);
+    return;
+  }
+  const sourceVal = /^\d+$/.test(raw) ? Number(raw) : raw;
+  setSourceFeedback(`Switching source to ${raw}...`);
+  if (await patchConfig({ source: sourceVal })) {
+    attachMjpegStream();
+  }
+});
+
+document.getElementById("btn-upload").addEventListener("click", async () => {
+  const file = ctrlUpload.files?.[0];
+  if (!file) {
+    setSourceFeedback("Please select a video file first.", true);
+    return;
+  }
+  const form = new FormData();
+  form.append("file", file);
+  setSourceFeedback(`Uploading ${file.name} and starting live analysis...`);
+  try {
+    const res = await fetch("/api/upload-video", { method: "POST", body: form });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      setSourceFeedback(errBody.detail || `Upload failed (HTTP ${res.status})`, true);
+      return;
+    }
+    const data = await res.json();
+    ctrlSourceUrl.value = data.source;
+    setSourceFeedback(`Analyzing uploaded video: ${data.filename}`);
+    attachMjpegStream();
+  } catch (err) {
+    console.error("Upload failed", err);
+    setSourceFeedback("Upload error — check server connection.", true);
+  }
+});
 
 function renderBars(containerId, counts, keys) {
   const el = document.getElementById(containerId);
@@ -120,6 +195,7 @@ async function initConfig() {
     ctrlDarken.value = cfg.demo_darken_factor;
     document.getElementById("darken-val").textContent = Number(cfg.demo_darken_factor).toFixed(2);
     ctrlCooldown.value = cfg.min_display_sec;
+    ctrlSourceUrl.value = String(cfg.source);
     updatePrivacyPill(cfg.privacy_blur);
   } catch (err) {
     console.error(err);
@@ -147,3 +223,4 @@ function connectWS() {
 
 initConfig();
 connectWS();
+window.addEventListener("load", attachMjpegStream);

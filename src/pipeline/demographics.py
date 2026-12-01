@@ -70,7 +70,31 @@ class MiVOLOBackend:
     """Hugging Face iitolstykh/mivolo_v2 FP16/FP32 inference backend."""
 
     def __init__(self, model_id: str = "iitolstykh/mivolo_v2", device: str = "auto") -> None:
+        import inspect
+        import timm.models._factory as _timm_factory
+        import timm.models._helpers as _timm_helpers
+        import timm.models._pretrained as _timm_pretrained
+        import timm.models.volo as _timm_volo
         from transformers import AutoConfig, AutoImageProcessor, AutoModelForImageClassification
+
+        if not hasattr(_timm_helpers, "remap_checkpoint") and hasattr(_timm_helpers, "remap_state_dict"):
+            _timm_helpers.remap_checkpoint = _timm_helpers.remap_state_dict
+        if not hasattr(_timm_pretrained, "split_model_name_tag") and hasattr(_timm_factory, "split_model_name_tag"):
+            _timm_pretrained.split_model_name_tag = _timm_factory.split_model_name_tag
+
+        # timm >= 0.9 inserted pos_drop_rate into VOLO.__init__; mivolo passes 21 positional args
+        if "pos_drop_rate" in inspect.signature(_timm_volo.VOLO.__init__).parameters and not getattr(
+            _timm_volo.VOLO.__init__, "_mivolo_patched", False
+        ):
+            _orig_volo_init = _timm_volo.VOLO.__init__
+
+            def _patched_volo_init(volo_self, *args, **kwargs):
+                if len(args) == 21 and "pos_drop_rate" not in kwargs and isinstance(args[16], type):
+                    args = args[:14] + (0.0,) + args[14:]
+                return _orig_volo_init(volo_self, *args, **kwargs)
+
+            _patched_volo_init._mivolo_patched = True
+            _timm_volo.VOLO.__init__ = _patched_volo_init
 
         if device == "auto":
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")

@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
+import shutil
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -106,6 +107,39 @@ def create_app(
             return pipe.update_config(patch)
         except FrameSourceError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/upload-video")
+    async def upload_video(file: UploadFile = File(...)):
+        allowed_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
+        raw_name = Path(file.filename or "upload.mp4").name
+        ext = Path(raw_name).suffix.lower()
+        if ext not in allowed_exts:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported video format '{ext}'. Allowed: {sorted(allowed_exts)}",
+            )
+
+        upload_dir = Path("data/uploads")
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = upload_dir / f"active_demo{ext}"
+        try:
+            with dest_path.open("wb") as out_f:
+                shutil.copyfileobj(file.file, out_f)
+        finally:
+            await file.close()
+
+        try:
+            cfg_view = pipe.update_config(RuntimeConfigPatch(source=str(dest_path)))
+        except FrameSourceError as exc:
+            dest_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        return {
+            "ok": True,
+            "filename": raw_name,
+            "source": str(dest_path),
+            "config": cfg_view.model_dump(),
+        }
 
     @app.get("/api/stream.mjpeg")
     async def stream_mjpeg():

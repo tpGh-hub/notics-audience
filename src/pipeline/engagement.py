@@ -167,3 +167,11 @@ class EngagementTracker:
         ids = list(self._expired)
         self._expired.clear()
         return ids
+
+    def reset(self) -> None:
+        """Clear all active and cumulative counters when switching video sources."""
+        self._states.clear()
+        self._expired.clear()
+        self._unique_visitors_total = 0
+        self._in_count = 0
+        self._out_count = 0

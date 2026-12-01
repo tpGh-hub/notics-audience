@@ -9,6 +9,7 @@ __pycache__/
 data/*.db
 data/*.db-wal
 data/*.db-shm
+data/uploads/
 models/*.pt
 models/*.pth
 models/*.onnx
