@@ -97,6 +97,7 @@ class AnalyticsPipeline:
         self._source_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._paused = False
         self._frame_idx = 0
         self._last_flush_ts = time.monotonic()
         self._last_flushed_visitors = 0
@@ -191,6 +192,10 @@ class AnalyticsPipeline:
         return frame
 
     def step_once(self) -> TelemetryPayload:
+        with self._lock:
+            if self._paused:
+                return self._latest_telemetry
+
         t_start = time.perf_counter()
         now_ts = time.monotonic()
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -337,6 +342,40 @@ class AnalyticsPipeline:
                 min_display_sec=self.cfg.ads.min_display_sec,
             )
 
+    @staticmethod
+    def _make_paused_jpeg() -> bytes | None:
+        canvas = np.full((360, 640, 3), 18, dtype=np.uint8)
+        cv2.putText(
+            canvas,
+            "Camera / Source Stopped",
+            (155, 185),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.9,
+            (148, 163, 184),
+            2,
+            cv2.LINE_AA,
+        )
+        ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        return buf.tobytes() if ok else None
+
+    def pause_source(self) -> TelemetryPayload:
+        """Stop capturing and release the active camera/video handle immediately."""
+        with self._source_lock:
+            self._release_source_locked()
+        paused_jpeg = self._make_paused_jpeg()
+        with self._lock:
+            self._paused = True
+            self._latest_jpeg = paused_jpeg
+            self._latest_telemetry = self._latest_telemetry.model_copy(
+                update={
+                    "timestamp_iso": datetime.now(timezone.utc).isoformat(),
+                    "status": "paused",
+                    "active_count": 0,
+                    "fps": 0.0,
+                }
+            )
+            return self._latest_telemetry
+
     def update_config(self, patch: RuntimeConfigPatch) -> RuntimeConfigView:
         new_source = None
         if patch.source is not None and patch.source != self.cfg.input.source:
@@ -355,6 +394,8 @@ class AnalyticsPipeline:
                 self._source.demo_darken_factor = patch.demo_darken_factor
 
         with self._lock:
+            if patch.source is not None:
+                self._paused = False
             if new_source is not None:
                 self.engagement.reset()
                 if self._demographics is not None and hasattr(self._demographics, "_states"):
@@ -399,6 +440,9 @@ class AnalyticsPipeline:
                             }
                         )
                     self._stop_event.wait(1.0)
+                    continue
+                if telemetry.status == "paused":
+                    self._stop_event.wait(0.25)
                     continue
                 if telemetry.status == "end_of_stream" or telemetry.status.startswith("source_error"):
                     self._stop_event.wait(1.0)

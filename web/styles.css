@@ -145,6 +145,16 @@ main { padding: 1rem 1.25rem; }
   font-size: 0.8rem;
   cursor: pointer;
 }
+.danger-btn {
+  background: #7f1d1d;
+  color: #fecaca;
+  border: 1px solid #b91c1c;
+  padding: 0.42rem 0.75rem;
+  border-radius: 8px;
+  font-weight: 600;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
 .small-btn { padding: 0.42rem 0.75rem; font-size: 0.8rem; }
 .source-feedback {
   margin: 0 0 0.5rem;

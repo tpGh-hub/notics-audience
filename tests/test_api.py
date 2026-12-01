@@ -133,3 +133,60 @@ def test_upload_video_switches_source_and_rejects_bad_extensions(tmp_path, monke
     assert data["filename"] == "crowd_night.mp4"
     assert "uploads" in data["source"]
     pipe.stop()
+
+
+def test_stop_source_releases_capture_and_sets_paused_status(tmp_path):
+    import numpy as np
+    from src.pipeline.runner import AnalyticsPipeline
+
+    released = {"count": 0}
+
+    class FakeSource:
+        def __init__(self, src, darken):
+            self.demo_darken_factor = darken
+
+        def read(self):
+            return np.full((120, 160, 3), 100, dtype=np.uint8)
+
+        def release(self):
+            released["count"] += 1
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "stop.db")
+    pipe = AnalyticsPipeline(
+        cfg,
+        source_factory=lambda s, d: FakeSource(s, d),
+        tracker=StubTracker(),
+        demographics=StubDemo(),
+    )
+    app = create_app(cfg=cfg, pipeline=pipe, start_pipeline=False)
+    client = TestClient(app)
+
+    t1 = pipe.step_once()
+    assert t1.status == "running"
+
+    resp = client.post("/api/source/stop")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "paused"
+    assert released["count"] == 1
+
+    t2 = pipe.step_once()
+    assert t2.status == "paused"
+
+    # Switching back via /api/config automatically resumes running
+    ok = client.patch("/api/config", json={"source": 0})
+    assert ok.status_code == 200
+    t3 = pipe.step_once()
+    assert t3.status == "running"
+    pipe.stop()

@@ -141,6 +141,11 @@ def create_app(
             "config": cfg_view.model_dump(),
         }
 
+    @app.post("/api/source/stop")
+    def stop_source():
+        telemetry = pipe.pause_source()
+        return {"ok": True, "status": telemetry.status}
+
     @app.get("/api/stream.mjpeg")
     async def stream_mjpeg():
         async def frame_generator():

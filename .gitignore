@@ -10,6 +10,7 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/uploads/
+sample_videos/
 models/*.pt
 models/*.pth
 models/*.onnx

@@ -94,6 +94,21 @@ document.getElementById("btn-webcam").addEventListener("click", async () => {
   }
 });
 
+document.getElementById("btn-stop-source").addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/source/stop", { method: "POST" });
+    if (res.ok) {
+      setSourceFeedback("Camera / source stopped.");
+      attachMjpegStream();
+    } else {
+      setSourceFeedback(`Failed to stop camera (HTTP ${res.status})`, true);
+    }
+  } catch (err) {
+    console.error("Stop source failed", err);
+    setSourceFeedback("Network error stopping camera", true);
+  }
+});
+
 document.getElementById("btn-apply-source").addEventListener("click", async () => {
   const raw = ctrlSourceUrl.value.trim();
   if (!raw) {
