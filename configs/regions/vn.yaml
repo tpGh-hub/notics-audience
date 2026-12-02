@@ -1,0 +1,9 @@
+# Vietnam profile: python main.py --region vn
+# age_bounds: child <16 (Luat Tre em 2016), senior >=60 (Luat Nguoi cao tuoi) -- legal basis not yet verified.
+demographics:
+  age_bounds: [16, 18, 31, 60]
+ads:
+  catalog_path: configs/ads_vn.yaml
+  family_adult_buckets: [young_adult, adult, senior]
+ui:
+  language: vi

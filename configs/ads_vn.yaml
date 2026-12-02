@@ -1,0 +1,7 @@
+# Vietnamese ad catalog. Add `min_audience_age: 18` to an item to suppress it when a possible minor is in view.
+- {ad_id: ad_young_female, title: "Lumina Glow — Mỹ phẩm & Thời trang", segment: young_female, media_url: /assets/ads/young_female.svg, media_type: image/svg+xml, tagline: "Dành cho khách nữ trẻ"}
+- {ad_id: ad_young_male, title: "Apex Pulse — Công nghệ & Thể thao", segment: young_male, media_url: /assets/ads/young_male.svg, media_type: image/svg+xml, tagline: "Dành cho khách nam trẻ"}
+- {ad_id: ad_adult_general, title: "Urban Roast — Cà phê & Không gian làm việc", segment: adult_general, media_url: /assets/ads/adult_general.svg, media_type: image/svg+xml, tagline: "Dành cho người đi làm (31-59)"}
+- {ad_id: ad_family_kids, title: "WonderPark — Khu vui chơi gia đình & trẻ em", segment: family_kids, media_url: /assets/ads/family_kids.svg, media_type: image/svg+xml, tagline: "Dành cho gia đình & trẻ em"}
+- {ad_id: ad_senior, title: "VitalCare — Sức khỏe & Nhà thuốc", segment: senior, media_url: /assets/ads/senior.svg, media_type: image/svg+xml, tagline: "Dành cho người cao tuổi (60+)"}
+- {ad_id: ad_default_ambient, title: "Chào mừng đến Smart Mall — Ưu đãi buổi tối", segment: default_ambient, media_url: /assets/ads/default_ambient.svg, media_type: image/svg+xml, tagline: "Khuyến mãi chung"}

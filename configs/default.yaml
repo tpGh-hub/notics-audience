@@ -8,6 +8,13 @@ enhancement:
   dark_threshold: 75.0
   gamma: 1.6
   clahe_clip_limit: 2.5
+  luminance_stat: median   # mean | median (inside engagement.roi_norm)
+  luminance_ema_alpha: 0.3
+  dark_hysteresis: 8.0
+  gamma_space: lab_l       # lab_l | bgr (legacy)
+  denoise: true
+  dehaze: true
+  apply_to: both           # both | detector_only
 
 detector:
   weights: models/yolov8x_person_face.pt
@@ -17,6 +24,10 @@ detector:
   tracker_cfg: bytetrack.yaml
   track_buffer: 60
   ioa_threshold: 0.6
+  track_high_thresh: 0.25
+  track_low_thresh: 0.1
+  new_track_thresh: 0.25
+  match_thresh: 0.8
 
 demographics:
   model_id: iitolstykh/mivolo_v2
@@ -24,6 +35,11 @@ demographics:
   infer_interval_frames: 15
   max_samples_per_id: 5
   min_crop_px: 24
+  age_bounds: [13, 18, 31, 51]  # upper bounds of child|teen|young_adult|adult; above = senior
+  bucket_hysteresis_years: 1.5
+  max_age_dispersion_years: 12.0
+  min_gender_vote_share: 0.7
+  min_samples_for_estimate: 1
 
 engagement:
   roi_norm: [0.0, 0.0, 1.0, 1.0]
@@ -43,3 +59,12 @@ privacy:
 storage:
   db_path: data/analytics.db
   flush_interval_sec: 10.0
+
+quality:
+  degraded_below: 0.6
+  unreliable_below: 0.3
+  unreliable_after_sec: 5.0
+  min_for_demographics: 0.35
+  fallback_on_unreliable: true
+  haze_above: 0.45
+  noisy_above_sigma: 8.0

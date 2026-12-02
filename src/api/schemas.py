@@ -50,6 +50,11 @@ class TelemetryPayload(BaseModel):
     video_duration_sec: float = 0.0
     playback_speed: float = 1.0
     loop_video: bool = True
+    frame_quality: float = 1.0
+    conditions: list[str] = Field(default_factory=list)
+    health: str = "ok"
+    demographics_active: bool = True
+    targeting_mode: str = "targeted"
 
 
 class VideoControlRequest(BaseModel):
@@ -78,6 +83,7 @@ class RuntimeConfigView(BaseModel):
     dark_threshold: float
     privacy_blur: bool
     min_display_sec: float
+    language: str = "en"
 
 
 class RuntimeConfigPatch(BaseModel):

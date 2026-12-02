@@ -55,3 +55,19 @@ def test_privacy_guard_expands_fallback_blur_for_partial_upper_body():
     guard = PrivacyGuard(privacy_blur=True, blur_kernel=31)
     out = guard.apply(frame, [partial_person])
     assert not np.array_equal(out[65:78, 70:130], frame[65:78, 70:130])
+
+
+def test_revived_track_id_after_ttl_is_not_counted_twice():
+    tracker = EngagementTracker(roi_norm=(0.0, 0.0, 1.0, 1.0), lost_ttl_sec=3.0)
+    p5 = TrackedPerson(5, (20, 20, 100, 200), 0.9, None, None)
+    p6 = TrackedPerson(6, (120, 20, 200, 200), 0.9, None, None)
+    tracker.update([p5], frame_shape=(240, 320), now_ts=0.0)
+    tracker.update([], frame_shape=(240, 320), now_ts=4.0)
+    assert 5 in tracker.pop_expired_ids()
+    s = tracker.update([p5], frame_shape=(240, 320), now_ts=5.0)
+    assert s.unique_visitors_total == 1
+    s = tracker.update([p5, p6], frame_shape=(240, 320), now_ts=5.5)
+    assert s.unique_visitors_total == 2
+    tracker.reset()
+    s = tracker.update([p5], frame_shape=(240, 320), now_ts=6.0)
+    assert s.unique_visitors_total == 1

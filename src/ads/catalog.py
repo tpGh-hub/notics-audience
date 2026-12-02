@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
 
 
 @dataclass(slots=True)
@@ -13,6 +16,16 @@ class AdItem:
     media_url: str
     media_type: str
     tagline: str
+    min_audience_age: int | None = None  # age-restricted ad (e.g. alcohol); see AdDecisionEngine
+
+
+def load_catalog(path: str) -> list[AdItem]:
+    """Load an ad catalog from a YAML list of AdItem fields; a default_ambient item is required."""
+    raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or []
+    items = [AdItem(**row) for row in raw]
+    if not any(i.segment == "default_ambient" for i in items):
+        raise ValueError(f"Ad catalog {path} must contain a 'default_ambient' item")
+    return items
 
 
 def default_ad_catalog() -> list[AdItem]:

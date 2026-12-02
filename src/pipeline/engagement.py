@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from src.pipeline.detector_tracker import Box, TrackedPerson
@@ -57,6 +58,8 @@ class EngagementTracker:
 
         self._states: dict[int, _InternalState] = {}
         self._expired: list[int] = []
+        # IDs expired by TTL; ByteTrack may revive them later and they must not be counted as new visitors.
+        self._recently_expired: OrderedDict[int, None] = OrderedDict()
         self._unique_visitors_total = 0
         self._in_count = 0
         self._out_count = 0
@@ -91,7 +94,10 @@ class EngagementTracker:
             center_y = (p.body_box[1] + p.body_box[3]) * 0.5
 
             if p.track_id not in self._states:
-                self._unique_visitors_total += 1
+                if p.track_id in self._recently_expired:
+                    del self._recently_expired[p.track_id]
+                else:
+                    self._unique_visitors_total += 1
                 self._states[p.track_id] = _InternalState(
                     first_seen_ts=now_ts,
                     last_seen_ts=now_ts,
@@ -126,6 +132,9 @@ class EngagementTracker:
         for tid in to_delete:
             del self._states[tid]
             self._expired.append(tid)
+            self._recently_expired[tid] = None
+            if len(self._recently_expired) > 2048:
+                self._recently_expired.popitem(last=False)
 
         active_tracks: dict[int, TrackEngagement] = {}
         for tid in seen_now:
@@ -172,6 +181,7 @@ class EngagementTracker:
         """Clear all active and cumulative counters when switching video sources."""
         self._states.clear()
         self._expired.clear()
+        self._recently_expired.clear()
         self._unique_visitors_total = 0
         self._in_count = 0
         self._out_count = 0

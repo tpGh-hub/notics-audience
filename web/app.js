@@ -64,7 +64,7 @@ async function patchConfig(body) {
 
 function updatePrivacyPill(enabled) {
   const pill = document.getElementById("privacy-pill");
-  pill.textContent = enabled ? "Zero-Storage · Blur ON" : "Zero-Storage · Blur OFF";
+  pill.textContent = tr(enabled ? "privacy.on" : "privacy.off");
 }
 
 const ctrlPrivacy = document.getElementById("ctrl-privacy");
@@ -209,16 +209,17 @@ document.getElementById("btn-upload").addEventListener("click", async () => {
   }
 });
 
-function renderBars(containerId, counts, keys) {
+function renderBars(containerId, counts, keys, labelPrefix) {
   const el = document.getElementById(containerId);
   const total = Math.max(1, Object.values(counts).reduce((a, b) => a + b, 0));
-  el.innerHTML = keys
+  const shown = counts.unknown ? keys.concat("unknown") : keys;
+  el.innerHTML = shown
     .map((k) => {
       const val = counts[k] || 0;
       const pct = Math.round((val / total) * 100);
       return `
         <div class="bar-row">
-          <div class="bar-head"><span>${k}</span><span>${val} (${pct}%)</span></div>
+          <div class="bar-head"><span>${tr(labelPrefix + k)}</span><span>${val} (${pct}%)</span></div>
           <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
         </div>`;
     })
@@ -253,11 +254,18 @@ function updateTelemetry(t) {
   document.getElementById("enhancer-used").textContent = `enhancer: ${t.enhancer_mode_used}`;
 
   const lightPill = document.getElementById("light-pill");
-  lightPill.textContent = `Lum: ${t.luminance.toFixed(0)} ${t.is_low_light ? "(LOW LIGHT)" : "(NORMAL)"}`;
+  lightPill.textContent = `Lum: ${t.luminance.toFixed(0)} ${tr(t.is_low_light ? "lum.low" : "lum.normal")}`;
   lightPill.classList.toggle("dark", t.is_low_light);
 
-  renderBars("age-bars", t.age_bucket_counts || {}, ["child", "teen", "young_adult", "adult", "senior"]);
-  renderBars("gender-bars", t.gender_counts || {}, ["female", "male"]);
+  const healthPill = document.getElementById("health-pill");
+  const health = t.health || "ok";
+  healthPill.textContent = `${tr("health." + health)} · ${Math.round((t.frame_quality ?? 1) * 100)}%`;
+  healthPill.title = (t.conditions || []).join(", ");
+  healthPill.classList.toggle("degraded", health === "degraded");
+  healthPill.classList.toggle("unreliable", health === "unreliable");
+
+  renderBars("age-bars", t.age_bucket_counts || {}, ["child", "teen", "young_adult", "adult", "senior"], "bucket.");
+  renderBars("gender-bars", t.gender_counts || {}, ["female", "male"], "gender.");
 
   if (t.current_ad) {
     document.getElementById("dash-ad-segment").textContent = t.current_ad.segment;
@@ -285,6 +293,7 @@ async function initConfig() {
     const res = await fetch("/api/config");
     if (!res.ok) return;
     const cfg = await res.json();
+    setLanguage(cfg.language);
     ctrlPrivacy.checked = cfg.privacy_blur;
     ctrlEnhancer.value = cfg.enhancer_mode;
     ctrlDarken.value = cfg.demo_darken_factor;

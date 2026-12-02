@@ -8,7 +8,7 @@
 
 ## 1. Intent and Why
 
-Traditional people-counting and retail demographic systems fail under real-world harsh lighting (dim lobbies, night-time outdoor displays, underground parking, strong backlighting) because standard detectors miss dark silhouettes and face-only age/gender models collapse when faces are noisy, small, or non-frontal. At the same time, deploying raw video analytics in commercial spaces raises strict personal data protection issues (e.g., Vietnam Personal Data Protection Law 2025 / Decree 13, GDPR).
+Traditional people-counting and retail demographic systems fail under real-world harsh lighting (dim lobbies, night-time outdoor displays, underground parking, strong backlighting) because standard detectors miss dark silhouettes and face-only age/gender models collapse when faces are noisy, small, or non-frontal. At the same time, deploying raw video analytics in commercial spaces raises strict personal data protection issues (e.g., Vietnam Personal Data Protection Law 2025 / Decree 13, GDPR; also Law on Personal Data Protection 91/2025/QH15 and Decree 356/2025/ND-CP — cited from in-session research; confirm against the official text).
 
 This project builds a **real-time, privacy-preserving people counting and demographic analytics system** optimized for low-light environments, driving a **Smart Digital Signage (DOOH) Ad Engine** that dynamically selects ads suited to the active audience while storing **zero raw frames or biometric identity vectors**.
 
@@ -22,10 +22,11 @@ This project builds a **real-time, privacy-preserving people counting and demogr
 - **Robust Demographic & Attention Estimation:** Estimate **age group** and **gender** using a dual-input (`face + body`) architecture (`MiVOLO v2` via Hugging Face / `yolov8x_person_face.pt`) so predictions still work when faces are obscured or dark; measure **dwell time** and **attention** (whether a tracked person has a visible forward-facing face toward the display).
 - **Dynamic Ad Decision Engine:** Aggregate active viewers over a sliding time window, weight by attention/dwell time, match audience segments (e.g., young male, young female, adult/middle-aged, senior, family/kids) to ad playlists, and enforce a cooldown window to prevent rapid ad flickering.
 - **Privacy-by-Design (Zero-Storage Edge Processing):** Process video frames purely in volatile memory (RAM), never persist raw frames/crops or facial identity embeddings (`face_embedding`) to disk, expire `track_id` state promptly upon exit, and default the debug preview stream to **face-blurred** output.
+- **Offline fairness/robustness evaluation (inference-only, public datasets, no training):** `scripts/eval_harsh.py` (synthetic degradations) and `scripts/eval_demographics.py` (FairFace-style CSV, dataset-provided group labels only). Never part of the runtime.
 - **Dual-View Web Interface:** Provide (1) a **Smart Billboard** screen displaying targeted ads in real time, and (2) an **Operator Analytics Dashboard** showing live masked video preview, active/total counts, dwell time, demographic breakdown charts, and current ad reasoning.
 
 ### Non-Goals
-- Training custom deep neural networks from scratch or running large-scale academic benchmark sweeps across external datasets (ExDark/RGBT-CC/PA-100K).
+- Training custom deep neural networks from scratch or running large-scale academic benchmark sweeps across external datasets (ExDark/RGBT-CC/PA-100K). *(Narrowed on purpose: small inference-only offline evaluation is now in scope, see Goals.)*
 - Facial recognition / re-identification across visits or across multiple cameras (no persistent user profiles).
 - Multi-camera distributed orchestration or cloud streaming of raw video.
 - Hardware thermal/mmWave radar driver integration (system targets standard RGB webcams and pre-recorded video files).
@@ -52,7 +53,7 @@ This project builds a **real-time, privacy-preserving people counting and demogr
    - *Trade-off:* Focuses on engineering quality, real-time performance, privacy guarantees, and end-to-end DOOH usability rather than novel model training.
 2. **Approach B — Research & Benchmark Pipeline:**
    - Focuses on PyTorch training/fine-tuning and ablation benchmarks across ExDark, LLVIP, PA-100K, and FairFace.
-   - *Rejected for primary scope:* Better suited for a research-only thesis; slower path to a live interactive demo.
+   - *Rejected for primary scope:* Better suited for a research-only thesis; slower path to a live interactive demo. *(Scope narrowed on purpose: only inference-only offline evaluation scripts were added; no training or ablation sweeps.)*
 3. **Approach C — Thermal / Multi-Modal Sensor System:**
    - Uses RGB-Thermal hardware or datasets.
    - *Rejected:* Requires specialized thermal camera hardware not present for live demo.

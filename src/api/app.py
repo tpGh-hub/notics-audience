@@ -11,7 +11,6 @@ from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSock
 from fastapi.responses import HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from src.ads.catalog import default_ad_catalog
 from src.api.schemas import AdItemSchema, RuntimeConfigPatch, RuntimeConfigView, VideoControlRequest
 from src.config import AppConfig
 from src.pipeline.ingestion import FrameSourceError
@@ -94,7 +93,7 @@ def create_app(
                 media_type=a.media_type,
                 tagline=a.tagline,
             )
-            for a in default_ad_catalog()
+            for a in pipe.catalog
         ]
 
     @app.get("/api/config", response_model=RuntimeConfigView)

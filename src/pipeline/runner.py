@@ -5,13 +5,13 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 
 import cv2
 import numpy as np
 
-from src.ads.catalog import AdItem, default_ad_catalog
+from src.ads.catalog import AdItem, default_ad_catalog, load_catalog
 from src.ads.engine import AdDecisionEngine
 from src.api.schemas import (
     AdItemSchema,
@@ -28,6 +28,7 @@ from src.pipeline.engagement import EngagementSummary, EngagementTracker
 from src.pipeline.enhancement import AdaptiveEnhancer
 from src.pipeline.ingestion import FrameSource, FrameSourceError
 from src.pipeline.privacy import PrivacyGuard
+from src.pipeline.quality import HealthMonitor, assess_frame
 from src.storage.db import AnalyticsDB, RollupRecord
 
 
@@ -74,6 +75,14 @@ class AnalyticsPipeline:
             clahe_clip_limit=cfg.enhancement.clahe_clip_limit,
             device=cfg.detector.device,
             zero_dce_weights=cfg.enhancement.zero_dce_weights,
+            luminance_stat=cfg.enhancement.luminance_stat,
+            ema_alpha=cfg.enhancement.luminance_ema_alpha,
+            dark_hysteresis=cfg.enhancement.dark_hysteresis,
+            gamma_space=cfg.enhancement.gamma_space,
+            denoise=cfg.enhancement.denoise,
+            dehaze=cfg.enhancement.dehaze,
+            roi_norm=cfg.engagement.roi_norm,
+            noisy_above_sigma=cfg.quality.noisy_above_sigma,
         )
         self._tracker = tracker
         self._demographics = demographics
@@ -83,16 +92,23 @@ class AnalyticsPipeline:
             line_y_norm=cfg.engagement.line_y_norm,
             min_face_attention_px=cfg.engagement.min_face_attention_px,
         )
+        self._health = HealthMonitor(
+            degraded_below=cfg.quality.degraded_below,
+            unreliable_below=cfg.quality.unreliable_below,
+            unreliable_after_sec=cfg.quality.unreliable_after_sec,
+        )
         self.privacy = PrivacyGuard(
             privacy_blur=cfg.privacy.privacy_blur,
             blur_kernel=cfg.privacy.blur_kernel,
         )
-        self.catalog = default_ad_catalog()
+        self.catalog = load_catalog(cfg.ads.catalog_path) if cfg.ads.catalog_path else default_ad_catalog()
         self.ad_engine = AdDecisionEngine(
             catalog=self.catalog,
             window_sec=cfg.ads.window_sec,
             min_display_sec=cfg.ads.min_display_sec,
             switch_margin=cfg.ads.switch_margin,
+            family_adult_buckets=tuple(cfg.ads.family_adult_buckets),
+            minor_safety_margin_years=cfg.ads.minor_safety_margin_years,
         )
 
         self._lock = threading.Lock()
@@ -130,6 +146,10 @@ class AnalyticsPipeline:
                 tracker_cfg=self.cfg.detector.tracker_cfg,
                 track_buffer=self.cfg.detector.track_buffer,
                 ioa_threshold=self.cfg.detector.ioa_threshold,
+                track_high_thresh=self.cfg.detector.track_high_thresh,
+                track_low_thresh=self.cfg.detector.track_low_thresh,
+                new_track_thresh=self.cfg.detector.new_track_thresh,
+                match_thresh=self.cfg.detector.match_thresh,
             )
         return self._tracker
 
@@ -141,6 +161,11 @@ class AnalyticsPipeline:
                 infer_interval_frames=self.cfg.demographics.infer_interval_frames,
                 max_samples_per_id=self.cfg.demographics.max_samples_per_id,
                 min_crop_px=self.cfg.demographics.min_crop_px,
+                age_bounds=self.cfg.demographics.age_bounds,
+                bucket_hysteresis_years=self.cfg.demographics.bucket_hysteresis_years,
+                max_age_dispersion_years=self.cfg.demographics.max_age_dispersion_years,
+                min_gender_vote_share=self.cfg.demographics.min_gender_vote_share,
+                min_samples_for_estimate=self.cfg.demographics.min_samples_for_estimate,
             )
         return self._demographics
 
@@ -230,21 +255,36 @@ class AnalyticsPipeline:
         now_iso = datetime.now(timezone.utc).isoformat()
         is_video_file, pos_sec, dur_sec, _ = meta
 
-        enh = self.enhancer.enhance(raw_frame)
+        qcfg = self.cfg.quality
+        roi = self.cfg.engagement.roi_norm
+        raw_q = assess_frame(raw_frame, roi, self.cfg.enhancement.dark_threshold)
+        enh = self.enhancer.enhance(raw_frame, quality=raw_q)
         lum = round(enh.luminance, 1)
         is_low_light = enh.is_low_light
         enh_mode_used = enh.mode_used
         work_frame = enh.frame
+        # Health follows the *enhanced* frame: a dark scene the enhancer recovers is still usable.
+        enh_q = assess_frame(work_frame, roi, self.cfg.enhancement.dark_threshold)
+        health = self._health.update(enh_q.score, now_ts)
+        demographics_active = enh_q.score >= qcfg.min_for_demographics
+        fallback = qcfg.fallback_on_unreliable and health == "unreliable"
 
         tracks = self._get_tracker().update(work_frame)
         summary = self.engagement.update(tracks, work_frame.shape[:2], now_ts=now_ts)
-        demo_est = self._get_demographics().process(work_frame, tracks, self._frame_idx)
+        if demographics_active:
+            demo_frame = raw_frame if self.cfg.enhancement.apply_to == "detector_only" else work_frame
+            demo_est = self._get_demographics().process(demo_frame, tracks, self._frame_idx)
+        else:  # keep what we already know about people still in view; run no new inference on a bad frame
+            present = {t.track_id for t in tracks}
+            demo_est = {tid: est for tid, est in self._latest_demos.items() if tid in present}
+        if raw_q.is_grayscale:  # IR/night-vision: colour cues are gone, don't claim a gender
+            demo_est = {tid: replace(est, gender="unknown") for tid, est in demo_est.items()}
 
         expired = self.engagement.pop_expired_ids()
         if expired:
             self._get_demographics().purge_ids(expired)
 
-        decision = self.ad_engine.decide(summary, demo_est, now_ts=now_ts)
+        decision = self.ad_engine.decide(summary, demo_est, now_ts=now_ts, force_default=fallback)
 
         age_counts = dict(Counter(est.age_bucket for est in demo_est.values()))
         gender_counts = dict(Counter(est.gender for est in demo_est.values()))
@@ -301,6 +341,11 @@ class AnalyticsPipeline:
                 video_duration_sec=dur_sec,
                 playback_speed=self._playback_speed,
                 loop_video=self._loop_video,
+                frame_quality=enh_q.score,
+                conditions=list(raw_q.conditions),
+                health=health,
+                demographics_active=demographics_active,
+                targeting_mode="fallback" if fallback else "targeted",
             )
             telemetry_out = self._latest_telemetry
 
@@ -393,6 +438,7 @@ class AnalyticsPipeline:
                 dark_threshold=self.cfg.enhancement.dark_threshold,
                 privacy_blur=self.cfg.privacy.privacy_blur,
                 min_display_sec=self.cfg.ads.min_display_sec,
+                language=self.cfg.ui.language,
             )
 
     @staticmethod
@@ -413,6 +459,8 @@ class AnalyticsPipeline:
 
     def _reset_tracking_state_locked(self) -> None:
         self.engagement.reset()
+        self._health.reset()
+        self.enhancer.reset()
         if self._demographics is not None and hasattr(self._demographics, "_states"):
             self._demographics._states.clear()
         self._last_flushed_visitors = 0

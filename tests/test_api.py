@@ -250,3 +250,38 @@ def test_video_control_play_pause_seek_speed_and_loop(tmp_path):
     assert r_play.status_code == 200
     assert r_play.json()["video_paused"] is False
     pipe.stop()
+
+
+def test_api_ads_lists_pipeline_catalog(tmp_path):
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "test.db")
+    app = create_app(cfg=cfg, start_pipeline=False)
+    client = TestClient(app)
+    ids = [a["ad_id"] for a in client.get("/api/ads").json()]
+    assert ids == [a.ad_id for a in app.state.pipeline.catalog]
+
+
+def test_region_profile_catalog_and_language_reach_api(tmp_path):
+    from pathlib import Path
+    from src.config import load_config
+
+    cfg = load_config(Path("configs/default.yaml"), region="vn")
+    cfg.storage.db_path = str(tmp_path / "vn.db")
+    app = create_app(cfg=cfg, start_pipeline=False)
+    client = TestClient(app)
+    titles = " ".join(a["title"] for a in client.get("/api/ads").json())
+    assert "Chào mừng" in titles
+    assert client.get("/api/config").json()["language"] == "vi"
+    default_cfg = AppConfig()
+    default_cfg.storage.db_path = str(tmp_path / "en.db")
+    assert TestClient(create_app(cfg=default_cfg, start_pipeline=False)).get("/api/config").json()["language"] == "en"
+
+
+def test_i18n_script_is_served_with_vietnamese_labels(tmp_path):
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "i18n.db")
+    client = TestClient(create_app(cfg=cfg, start_pipeline=False))
+    body = client.get("/static/i18n.js")
+    assert body.status_code == 200
+    assert "Người cao tuổi" in body.text and "Không xác định" in body.text
+    assert "/static/i18n.js" in client.get("/").text

@@ -190,6 +190,10 @@ class UltralyticsTrackerBackend:
         conf_thresh: float = 0.25,
         tracker_cfg: str = "bytetrack.yaml",
         track_buffer: int = 60,
+        track_high_thresh: float = 0.25,
+        track_low_thresh: float = 0.1,
+        new_track_thresh: float = 0.25,
+        match_thresh: float = 0.8,
     ) -> None:
         from ultralytics import YOLO
         from ultralytics.cfg import DEFAULT_CFG_DICT
@@ -215,6 +219,11 @@ class UltralyticsTrackerBackend:
         )
         bt_args = IterableSimpleNamespace(**YAML.load(check_yaml(tracker_cfg)))
         bt_args.track_buffer = track_buffer
+        # conf_thresh only filters faces; whether a low-confidence person becomes a track is decided here.
+        bt_args.track_high_thresh = track_high_thresh
+        bt_args.track_low_thresh = track_low_thresh
+        bt_args.new_track_thresh = new_track_thresh
+        bt_args.match_thresh = match_thresh
         if "botsort" in str(tracker_cfg).lower():
             self.byte_tracker = BOTSORT(bt_args)
         else:
@@ -311,6 +320,10 @@ class PersonFaceTracker:
         ioa_threshold: float = 0.6,
         rescue_unmatched_faces: bool = True,
         backend: TrackerBackend | None = None,
+        track_high_thresh: float = 0.25,
+        track_low_thresh: float = 0.1,
+        new_track_thresh: float = 0.25,
+        match_thresh: float = 0.8,
     ) -> None:
         self.ioa_threshold = ioa_threshold
         self._rescue_tracker = _FaceRescueTracker(ttl_frames=track_buffer) if rescue_unmatched_faces else None
@@ -321,6 +334,10 @@ class PersonFaceTracker:
             conf_thresh=conf_thresh,
             tracker_cfg=tracker_cfg,
             track_buffer=track_buffer,
+            track_high_thresh=track_high_thresh,
+            track_low_thresh=track_low_thresh,
+            new_track_thresh=new_track_thresh,
+            match_thresh=match_thresh,
         )
 
     def update(self, frame: np.ndarray) -> list[TrackedPerson]:

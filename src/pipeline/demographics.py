@@ -12,39 +12,38 @@ import torch
 from src.pipeline.detector_tracker import Box, TrackedPerson, clamp_box
 
 
-def age_to_bucket(age: float) -> str:
-    """Map continuous predicted age into discrete DOOH audience buckets."""
-    if age < 13.0:
-        return "child"
-    if age < 18.0:
-        return "teen"
-    if age < 31.0:
-        return "young_adult"
-    if age < 51.0:
-        return "adult"
-    return "senior"
+BUCKET_NAMES = ("child", "teen", "young_adult", "adult", "senior")
+DEFAULT_AGE_BOUNDS = (13.0, 18.0, 31.0, 51.0)
+AgeBounds = tuple[float, float, float, float]
 
 
-_BUCKET_BOUNDS: dict[str, tuple[float, float]] = {
-    "child": (-1e9, 13.0),
-    "teen": (13.0, 18.0),
-    "young_adult": (18.0, 31.0),
-    "adult": (31.0, 51.0),
-    "senior": (51.0, 1e9),
-}
+def age_to_bucket(age: float, bounds: AgeBounds = DEFAULT_AGE_BOUNDS) -> str:
+    """Map continuous predicted age into discrete DOOH audience buckets (bounds = upper edges of the first four)."""
+    for name, upper in zip(BUCKET_NAMES, bounds):
+        if age < upper:
+            return name
+    return BUCKET_NAMES[-1]
+
+
+def _bucket_range(bucket: str, bounds: AgeBounds) -> tuple[float, float]:
+    idx = BUCKET_NAMES.index(bucket)
+    low = -1e9 if idx == 0 else bounds[idx - 1]
+    high = 1e9 if idx == len(bounds) else bounds[idx]
+    return low, high
 
 
 def _resolve_bucket_with_hysteresis(
     age: float,
     prev_bucket: str | None,
     margin: float = 1.5,
+    bounds: AgeBounds = DEFAULT_AGE_BOUNDS,
 ) -> str:
     """Keep previous bucket within +-margin of its boundary to prevent boundary jitter."""
-    if prev_bucket in _BUCKET_BOUNDS:
-        low, high = _BUCKET_BOUNDS[prev_bucket]
+    if prev_bucket in BUCKET_NAMES:
+        low, high = _bucket_range(prev_bucket, bounds)
         if (low - margin) <= age < (high + margin):
             return prev_bucket
-    return age_to_bucket(age)
+    return age_to_bucket(age, bounds)
 
 
 def _weighted_median(samples: list[tuple[float, float]]) -> float:
@@ -173,11 +172,13 @@ class MiVOLOBackend:
         id2label = getattr(self.config, "gender_id2label", None) or getattr(
             self.config, "id2label", {0: "male", 1: "female"}
         )
-        for age_val, g_idx in zip(ages, gender_probs or [0] * len(ages)):
-            idx_int = int(g_idx)
-            raw_label = id2label.get(idx_int, id2label.get(str(idx_int), "male"))
-            label = str(raw_label).lower()
-            gender = "female" if "female" in label else "male"
+        # No gender output (or an unrecognised label) means "unknown", never a silent default to male.
+        for age_val, g_idx in zip(ages, gender_probs or [None] * len(ages)):
+            label = ""
+            if g_idx is not None:
+                idx_int = int(g_idx)
+                label = str(id2label.get(idx_int, id2label.get(str(idx_int), ""))).lower()
+            gender = "female" if "female" in label else ("male" if "male" in label else "unknown")
             results.append((max(1.0, min(100.0, float(age_val))), gender))
         return results
 
@@ -194,7 +195,17 @@ class DemographicEstimator:
         min_crop_px: int = 24,
         edge_margin_px: int = 4,
         backend: DemographicBackend | None = None,
+        age_bounds: AgeBounds = DEFAULT_AGE_BOUNDS,
+        bucket_hysteresis_years: float = 1.5,
+        max_age_dispersion_years: float = 12.0,
+        min_gender_vote_share: float = 0.7,
+        min_samples_for_estimate: int = 1,
     ) -> None:
+        self.max_age_dispersion_years = max_age_dispersion_years
+        self.min_gender_vote_share = min_gender_vote_share
+        self.min_samples_for_estimate = min_samples_for_estimate
+        self.age_bounds = age_bounds
+        self.bucket_hysteresis_years = bucket_hysteresis_years
         self.model_id = model_id
         self.device = device
         self.infer_interval_frames = infer_interval_frames
@@ -314,9 +325,19 @@ class DemographicEstimator:
             gender_weights: dict[str, float] = {}
             for _, g_label, w in st.samples:
                 gender_weights[g_label] = gender_weights.get(g_label, 0.0) + w
-            top_gender = max(gender_weights.items(), key=lambda kv: kv[1])[0]
-            bucket = _resolve_bucket_with_hysteresis(med_age, st.current_bucket)
-            st.current_bucket = bucket
+            top_gender, top_w = max(gender_weights.items(), key=lambda kv: kv[1])
+            total_w = sum(gender_weights.values())
+            age_dispersion = _weighted_median([(abs(s[0] - med_age), s[2]) for s in st.samples])
+            enough = len(st.samples) >= self.min_samples_for_estimate
+            if enough and age_dispersion <= self.max_age_dispersion_years:
+                bucket = _resolve_bucket_with_hysteresis(
+                    med_age, st.current_bucket, self.bucket_hysteresis_years, self.age_bounds
+                )
+                st.current_bucket = bucket
+            else:
+                bucket = "unknown"  # samples disagree or too few: abstain, keep hysteresis state untouched
+            if not enough or (total_w > 0 and top_w / total_w < self.min_gender_vote_share):
+                top_gender = "unknown"
             estimates[person.track_id] = DemographicEstimate(
                 age=round(med_age, 1),
                 age_bucket=bucket,

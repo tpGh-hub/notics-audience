@@ -195,3 +195,79 @@ def test_bucket_boundary_hysteresis_prevents_flip_flop_around_31():
 
     r2 = est.process(frame, [person], frame_idx=5)
     assert r2[1].age_bucket == "young_adult"
+
+
+def test_age_bounds_vn_buckets():
+    vn = (16.0, 18.0, 31.0, 60.0)
+    assert age_to_bucket(15.9, vn) == "child"
+    assert age_to_bucket(17.0, vn) == "teen"
+    assert age_to_bucket(59.9, vn) == "adult"
+    assert age_to_bucket(60.0, vn) == "senior"
+
+
+def test_mivolo_backend_returns_unknown_gender_without_gender_output():
+    import cv2
+    import torch
+    from types import SimpleNamespace
+    from src.pipeline.demographics import MiVOLOBackend
+
+    class FakeProcessor:
+        def __call__(self, images):
+            arr = np.stack([cv2.resize(img, (16, 16)) for img in images]).astype(np.float32)
+            return {"pixel_values": torch.from_numpy(arr).permute(0, 3, 1, 2)}
+
+    class NoGenderModel:
+        def __call__(self, faces_input, body_input):
+            return SimpleNamespace(age_output=torch.tensor([30.0]))
+
+    backend = MiVOLOBackend.__new__(MiVOLOBackend)
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+    backend.config = SimpleNamespace(id2label={0: "male", 1: "female"})
+    backend.processor = FakeProcessor()
+    backend.model = NoGenderModel()
+    body = np.full((40, 40, 3), 100, dtype=np.uint8)
+    assert backend.predict_batch([None], [body]) == [(30.0, "unknown")]
+
+    class WeirdLabelModel:
+        def __call__(self, faces_input, body_input):
+            return SimpleNamespace(age_output=torch.tensor([30.0]), gender_class_idx=torch.tensor([0]))
+
+    backend.model = WeirdLabelModel()
+    backend.config = SimpleNamespace(id2label={0: "LABEL_0"}, gender_id2label={0: "LABEL_0"})
+    assert backend.predict_batch([None], [body]) == [(30.0, "unknown")]
+
+
+def _estimator_with(preds, **kw):
+    it = iter(preds)
+
+    class Seq:
+        def predict_batch(self, face_crops, body_crops):
+            return [next(it)]
+
+    est = DemographicEstimator(infer_interval_frames=1, max_samples_per_id=10, min_crop_px=20, backend=Seq(), **kw)
+    frame = np.zeros((200, 200, 3), dtype=np.uint8)
+    person = TrackedPerson(1, (10, 10, 90, 180), 0.9, None, None)
+    res = {}
+    for i in range(len(preds)):
+        res = est.process(frame, [person], frame_idx=i * 2)
+    return res[1]
+
+
+def test_high_age_dispersion_yields_unknown_bucket():
+    spread = _estimator_with([(20.0, "male"), (60.0, "male")])
+    assert spread.age_bucket == "unknown"
+    tight = _estimator_with([(28.0, "male"), (30.0, "male"), (29.0, "male")])
+    assert tight.age_bucket == "young_adult"
+
+
+def test_split_gender_vote_yields_unknown():
+    split = _estimator_with([(30.0, "male")] * 3 + [(30.0, "female")] * 2)
+    assert split.gender == "unknown"
+    clear = _estimator_with([(30.0, "male")] * 4 + [(30.0, "female")])
+    assert clear.gender == "male"
+
+
+def test_min_samples_gate_makes_estimate_unknown():
+    est = _estimator_with([(30.0, "male")], min_samples_for_estimate=2)
+    assert est.age_bucket == "unknown" and est.gender == "unknown"

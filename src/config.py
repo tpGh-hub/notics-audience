@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class InputConfig(BaseModel):
@@ -21,6 +21,13 @@ class EnhancementConfig(BaseModel):
     gamma: float = Field(default=1.6, ge=0.5, le=5.0)
     clahe_clip_limit: float = Field(default=2.5, ge=0.5, le=10.0)
     zero_dce_weights: str | None = None
+    luminance_stat: Literal["mean", "median"] = "median"  # median inside engagement.roi_norm ignores bright signs
+    luminance_ema_alpha: float = Field(default=0.3, ge=0.05, le=1.0)  # 1.0 = no smoothing
+    dark_hysteresis: float = Field(default=8.0, ge=0.0, le=100.0)
+    gamma_space: Literal["bgr", "lab_l"] = "lab_l"  # "bgr" = legacy per-channel gamma
+    denoise: bool = True
+    dehaze: bool = True
+    apply_to: Literal["both", "detector_only"] = "both"  # detector_only: demographics sees the raw frame
 
 
 class DetectorConfig(BaseModel):
@@ -31,6 +38,10 @@ class DetectorConfig(BaseModel):
     tracker_cfg: str = "bytetrack.yaml"
     track_buffer: int = Field(default=60, ge=10, le=300)
     ioa_threshold: float = Field(default=0.6, ge=0.1, le=1.0)
+    track_high_thresh: float = Field(default=0.25, ge=0.01, le=0.99)
+    track_low_thresh: float = Field(default=0.1, ge=0.01, le=0.99)
+    new_track_thresh: float = Field(default=0.25, ge=0.01, le=0.99)
+    match_thresh: float = Field(default=0.8, ge=0.01, le=0.99)
 
 
 class DemographicsConfig(BaseModel):
@@ -39,6 +50,20 @@ class DemographicsConfig(BaseModel):
     infer_interval_frames: int = Field(default=15, ge=1, le=300)
     max_samples_per_id: int = Field(default=5, ge=1, le=50)
     min_crop_px: int = Field(default=24, ge=8, le=256)
+    # Upper bounds of child/teen/young_adult/adult; everything above is "senior". Bucket names stay fixed.
+    age_bounds: tuple[float, float, float, float] = (13.0, 18.0, 31.0, 51.0)
+    bucket_hysteresis_years: float = Field(default=1.5, ge=0.0, le=10.0)
+    # Abstention: say "unknown" instead of guessing when the evidence is weak or contradictory.
+    max_age_dispersion_years: float = Field(default=12.0, ge=1.0, le=60.0)
+    min_gender_vote_share: float = Field(default=0.7, ge=0.5, le=1.0)
+    min_samples_for_estimate: int = Field(default=1, ge=1, le=50)
+
+    @field_validator("age_bounds")
+    @classmethod
+    def _bounds_ascend(cls, v: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+        if v[0] <= 0 or not all(a < b for a, b in zip(v, v[1:])):
+            raise ValueError("age_bounds must be positive and strictly ascending")
+        return v
 
 
 class EngagementConfig(BaseModel):
@@ -52,6 +77,11 @@ class AdsConfig(BaseModel):
     window_sec: float = Field(default=5.0, gt=0.5, le=120.0)
     min_display_sec: float = Field(default=12.0, ge=0.0, le=300.0)
     switch_margin: float = Field(default=1.2, ge=1.0, le=10.0)
+    catalog_path: str | None = None  # YAML ad catalog; None = built-in default catalog
+    # Age buckets that count as "family" when a child is also in view (multi-generation groups: add "senior").
+    family_adult_buckets: list[Literal["teen", "young_adult", "adult", "senior"]] = ["young_adult", "adult"]
+    # Extra years on top of an ad's min_audience_age, because age estimates are noisy.
+    minor_safety_margin_years: float = Field(default=5.0, ge=0.0, le=30.0)
 
 
 class PrivacyConfig(BaseModel):
@@ -64,8 +94,24 @@ class StorageConfig(BaseModel):
     flush_interval_sec: float = Field(default=10.0, ge=0.0, le=3600.0)
 
 
+class QualityConfig(BaseModel):
+    degraded_below: float = Field(default=0.6, ge=0.0, le=1.0)
+    unreliable_below: float = Field(default=0.3, ge=0.0, le=1.0)
+    unreliable_after_sec: float = Field(default=5.0, ge=0.0, le=300.0)
+    min_for_demographics: float = Field(default=0.35, ge=0.0, le=1.0)
+    fallback_on_unreliable: bool = True
+    haze_above: float = Field(default=0.45, ge=0.0, le=1.0)
+    noisy_above_sigma: float = Field(default=8.0, ge=0.0, le=100.0)
+
+
+class UIConfig(BaseModel):
+    language: Literal["en", "vi"] = "en"
+
+
 class AppConfig(BaseModel):
+    ui: UIConfig = Field(default_factory=UIConfig)
     input: InputConfig = Field(default_factory=InputConfig)
+    quality: QualityConfig = Field(default_factory=QualityConfig)
     enhancement: EnhancementConfig = Field(default_factory=EnhancementConfig)
     detector: DetectorConfig = Field(default_factory=DetectorConfig)
     demographics: DemographicsConfig = Field(default_factory=DemographicsConfig)
@@ -75,10 +121,22 @@ class AppConfig(BaseModel):
     storage: StorageConfig = Field(default_factory=StorageConfig)
 
 
-def load_config(path: Path | str = "configs/default.yaml") -> AppConfig:
-    """Load and validate an AppConfig from a YAML file."""
+def _deep_merge(base: dict, override: dict) -> dict:
+    out = dict(base)
+    for k, v in override.items():
+        out[k] = _deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+def load_config(path: Path | str = "configs/default.yaml", region: str | None = None) -> AppConfig:
+    """Load and validate an AppConfig from YAML; `region` deep-merges configs/regions/<region>.yaml over it."""
     cfg_path = Path(path)
     if not cfg_path.exists():
         raise FileNotFoundError(f"Config file not found: {cfg_path}")
     raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    if region:
+        region_path = cfg_path.parent / "regions" / f"{region}.yaml"
+        if not region_path.exists():
+            raise FileNotFoundError(f"Region profile not found: {region_path}")
+        raw = _deep_merge(raw, yaml.safe_load(region_path.read_text(encoding="utf-8")) or {})
     return AppConfig(**raw)

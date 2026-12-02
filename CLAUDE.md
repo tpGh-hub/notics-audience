@@ -1,0 +1,56 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+Low-Light Smart DOOH & People Analytics (branded "LuminaCount"): a real-time, privacy-preserving people counter and demographic estimator for dark scenes, which drives a targeted digital-signage ad engine. Python + FastAPI backend, vanilla JS web UI. The README is a one-line stub; the real design lives in `docs/superpowers/specs/2026-11-29-lowlight-dooh-people-analytics-design.md` (and a matching plan in `docs/superpowers/plans/`).
+
+## Commands
+
+Windows, Python venv at `.venv` (the venv's Python is what `run_app.bat` uses).
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt   # install deps
+.\.venv\Scripts\python.exe main.py                              # serve on http://127.0.0.1:8000
+.\.venv\Scripts\python.exe main.py --source 0 --port 8000       # --source: webcam index or video path; also --config, --host
+.\run_app.bat                                                   # same, plus auto-opens the browser
+.\.venv\Scripts\python.exe -m pytest                            # all tests
+.\.venv\Scripts\python.exe -m pytest tests/test_api.py::test_video_control_play_pause_seek_speed_and_loop   # single test
+```
+
+No linter/formatter is configured. `main.py` and the API read `configs/`, `web/`, `assets/` and `data/` relative to the **current working directory**, so run from the repo root.
+
+## Architecture
+
+Single process. `main.py` loads `configs/default.yaml` into the pydantic `AppConfig` (`src/config.py`, which holds all validation bounds), then `create_app()` (`src/api/app.py`) builds a FastAPI app around one `AnalyticsPipeline` (`src/pipeline/runner.py`). The pipeline runs on a **daemon background thread**; HTTP/WebSocket handlers only read its latest snapshot or mutate it under locks.
+
+Per-frame flow in `AnalyticsPipeline._process_frame`:
+`FrameSource` (webcam/video, optional synthetic darkening) → `AdaptiveEnhancer` (luminance check, CLAHE+gamma or Zero-DCE only when dark) → `PersonFaceTracker` (YOLOv8 person+face, ByteTrack, face-to-body pairing) → `EngagementTracker` (ROI dwell, attention, line-crossing counts, track expiry) → `DemographicEstimator` (MiVOLO v2, run every N frames, per-ID quality-weighted voting, body-only fallback) → `AdDecisionEngine` (sliding-window segment scoring with cooldown and switch-margin hysteresis) → `PrivacyGuard` (blurs faces) → annotated JPEG.
+
+Outputs:
+- `GET /api/stream.mjpeg` — blurred, annotated preview.
+- `WS /ws/telemetry` — `TelemetryPayload` (`src/api/schemas.py`) every 250 ms.
+- `AnalyticsDB` (SQLite, `src/storage/db.py`) — anonymized aggregate rollups flushed every `storage.flush_interval_sec`.
+- REST: `/api/stats`, `/api/ads`, `/api/config` (GET/PATCH), `/api/upload-video`, `/api/source/stop`, `/api/video/control`.
+
+`web/` (`index.html`, `app.js`, `styles.css`) is one page with a billboard view and an operator dashboard. It is served at `/`, with static files under `/static` and ad media under `/assets`.
+
+### Things that span files
+
+- **Locking:** the runner has two locks. `_lock` guards telemetry and state. `_source_lock` guards the capture handle. Source switching, stop, seek and the pipeline loop all go through them, so keep that discipline when adding controls. `update_config` hot-swaps source, enhancer mode, privacy blur and ad cooldown at runtime without restarting.
+- **Playback state:** `_paused` is a source stop (camera released). `_playback_paused` is a video-file pause. End-of-stream on a file sets `_playback_paused`, and pressing play afterwards seeks to 0 and resets tracking state (`_reset_tracking_state_locked`).
+- **Dependency injection for tests:** `AnalyticsPipeline` takes `source_factory`, `tracker` and `demographics` so tests can fake the heavy models. Models load lazily (`_get_tracker`, `_get_demographics`). Tests use these fakes instead of real weights.
+- **Privacy invariant (a core design requirement):** never write raw frames, face crops or embeddings to disk or the DB. Only RAM processing plus aggregate rollups. `test_e2e_smoke.py` asserts that no images are written. Uploaded videos are saved to `data/uploads/active_demo.<ext>` (git-ignored) as the demo input only.
+- **Model weights are fetched at runtime:** `models/yolov8x_person_face.pt` is downloaded from Hugging Face (`iitolstykh/YOLO-Face-Person-Detector`) on first run. If that fails it falls back to `yolov8n.pt`, which has no face class. MiVOLO v2 (`iitolstykh/mivolo_v2`) loads with `trust_remote_code=True`.
+- **timm compatibility shim:** `src/pipeline/demographics.py` monkey-patches `timm.models` (remaps `remap_checkpoint`, `split_model_name_tag` and the `VOLO.__init__` `pos_drop_rate` argument) so the remote MiVOLO code works. `requirements.txt` pins `timm<1.0.0`. Don't bump timm without re-checking this shim.
+- Target hardware per the spec is an RTX 4060 8 GB; models run in FP16 on CUDA and FP32 on CPU (`device: auto`).
+
+### Robustness / Asia-VN additions
+
+- **Quality + health:** `src/pipeline/quality.py` — `assess_frame()` scores each frame (ROI-median luminance, clipping/glare, noise sigma, haze, grayscale/IR) and `HealthMonitor` turns the score into `ok`/`degraded`/`unreliable`. Runner skips demographics below `quality.min_for_demographics`; when `unreliable` and `quality.fallback_on_unreliable`, the ad engine gets `force_default=True` (bypasses cooldown, reason "Low signal quality; default ambient"). Telemetry gained `frame_quality`, `conditions`, `health`, `demographics_active`, `targeting_mode`.
+- **Abstention:** the estimator emits `"unknown"` age bucket (high age dispersion) or gender (weak vote share, grayscale frames); the ad engine ignores unknown buckets and maps unknown-gender teens/young adults to `adult_general`. Dashboard shows an "unknown" bar only when present.
+- **Enhancer:** `enhancement.*` adds ROI-median luminance with EMA + hysteresis (no flicker), LAB-L gamma, bilateral denoise, dark-channel-prior dehaze (`src/pipeline/dehaze.py`), `apply_to: detector_only`. Legacy behaviour recipe: `luminance_stat: mean`, `luminance_ema_alpha: 1.0`, `dark_hysteresis: 0`, `gamma_space: bgr`, `denoise: false`, `dehaze: false`.
+- **Region profiles:** `python main.py --region vn` deep-merges `configs/regions/vn.yaml` over the base config (age bounds `[16,18,31,60]`, Vietnamese ad catalog `configs/ads_vn.yaml`, `ui.language: vi`). Bucket names are fixed; only `demographics.age_bounds` moves. Ads may set `min_audience_age`; they are dropped while the youngest estimated age is below it + `ads.minor_safety_margin_years`. Fail-closed: a viewer with no estimate or an "unknown" one blocks restricted ads, and a restricted ad already on screen is dropped immediately (no cooldown wait). UI strings live in `web/i18n.js` (`tr(key)`, not `t`).
+- **Offline evaluation (`src/eval/`, `scripts/`):** `eval_harsh.py` (legacy vs improved enhancer under synthetic degradations) and `eval_demographics.py` (FairFace-style CSV; group labels come only from the dataset). Write aggregates to git-ignored `reports/`. **Runtime code must never import `src.eval`**, and the app never infers ethnicity or skin tone.
+- Tracker low-confidence thresholds (`detector.track_high_thresh` etc.) are configurable; revived expired IDs are not re-counted in `unique_visitors_total`.

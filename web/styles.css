@@ -61,6 +61,8 @@ body {
 }
 .privacy-pill { border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
 .light-pill.dark { border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }
+.health-pill.degraded { border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }
+.health-pill.unreliable { border-color: rgba(239, 68, 68, 0.65); color: #fecaca; }
 
 main { padding: 1rem 1.25rem; }
 .view { display: none; }

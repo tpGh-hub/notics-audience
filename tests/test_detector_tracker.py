@@ -155,3 +155,30 @@ def test_precision_kwargs_uses_quantize_fp16_on_cuda():
 
     b.device = "cpu"
     assert b._precision_kwargs() == {}
+
+
+def test_tracker_thresholds_reach_bytetrack_args(monkeypatch):
+    import ultralytics
+    from types import SimpleNamespace
+    from src.pipeline.detector_tracker import UltralyticsTrackerBackend
+
+    class FakeYOLO:
+        def __init__(self, *_a, **_k):
+            self.names = {0: "person", 1: "face"}
+
+    monkeypatch.setattr(ultralytics, "YOLO", FakeYOLO)
+    monkeypatch.setattr(UltralyticsTrackerBackend, "_resolve_weights", staticmethod(lambda w, f: "fake.pt"))
+    backend = UltralyticsTrackerBackend(
+        device="cpu",
+        track_high_thresh=0.15,
+        track_low_thresh=0.05,
+        new_track_thresh=0.2,
+        match_thresh=0.7,
+    )
+    args = backend.byte_tracker.args
+    assert (args.track_high_thresh, args.track_low_thresh, args.new_track_thresh, args.match_thresh) == (
+        0.15,
+        0.05,
+        0.2,
+        0.7,
+    )
