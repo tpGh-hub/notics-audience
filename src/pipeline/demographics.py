@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import logging
+import queue
+import threading
+import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -11,6 +15,8 @@ import torch
 
 from src.pipeline.detector_tracker import Box, TrackedPerson, clamp_box
 
+
+logger = logging.getLogger(__name__)
 
 BUCKET_NAMES = ("child", "teen", "young_adult", "adult", "senior")
 DEFAULT_AGE_BOUNDS = (13.0, 18.0, 31.0, 51.0)
@@ -183,8 +189,23 @@ class MiVOLOBackend:
         return results
 
 
+@dataclass(slots=True)
+class _Job:
+    """One batch of crops for the model, cut on the pipeline thread (crops are copies, safe to use elsewhere)."""
+
+    epoch: int
+    frame_idx: int
+    ids: list[int] = field(default_factory=list)
+    faces: list[np.ndarray | None] = field(default_factory=list)
+    bodies: list[np.ndarray] = field(default_factory=list)
+    has_face: list[bool] = field(default_factory=list)
+    weights: list[float] = field(default_factory=list)
+
+
 class DemographicEstimator:
     """Schedules periodic batched MiVOLO inference and stabilizes per-ID estimates via quality-weighted voting."""
+
+    px_scale: float = 1.0  # runner sets this when it downscales frames, so pixel thresholds keep their native meaning
 
     def __init__(
         self,
@@ -200,7 +221,27 @@ class DemographicEstimator:
         max_age_dispersion_years: float = 12.0,
         min_gender_vote_share: float = 0.7,
         min_samples_for_estimate: int = 1,
+        max_infer_per_frame: int = 64,
+        async_inference: bool = False,
+        failure_backoff_sec: float = 1.0,
     ) -> None:
+        self.max_infer_per_frame = max_infer_per_frame
+        self.async_inference = async_inference
+        # One lock guards _states/_epoch/_busy: scheduling, the worker applying results, estimates, purge and reset.
+        self._lock = threading.RLock()
+        self._epoch = 0  # bumped by reset(): results of jobs started before it are dropped (track ids get reused)
+        self._busy = False  # a job is queued or running (async mode keeps at most one in flight)
+        self._idle = threading.Event()
+        self._idle.set()
+        self._jobs: queue.Queue[_Job | None] = queue.Queue()
+        self._worker: threading.Thread | None = None
+        self._last_error_log = 0.0
+        # After a failed model call/load: no new jobs for failure_backoff_sec * 2^(streak-1) (max 30 s), so a broken
+        # model is not retried every frame. last_error is shown in telemetry until a job succeeds again.
+        self.failure_backoff_sec = failure_backoff_sec
+        self.last_error = ""
+        self._fail_streak = 0
+        self._backoff_until = 0.0
         self.max_age_dispersion_years = max_age_dispersion_years
         self.min_gender_vote_share = min_gender_vote_share
         self.min_samples_for_estimate = min_samples_for_estimate
@@ -220,14 +261,23 @@ class DemographicEstimator:
             self._backend = MiVOLOBackend(model_id=self.model_id, device=self.device)
         return self._backend
 
-    def _safe_crop(self, frame: np.ndarray, box: Box, min_px: int) -> np.ndarray | None:
+    def _crop_box(self, frame: np.ndarray, box: Box, min_px: int) -> Box | None:
+        """The in-frame box if it is big enough to crop, else None (no pixels copied)."""
         h, w = frame.shape[:2]
         clipped = clamp_box(box, width=w, height=h)
         if clipped is None:
             return None
         x1, y1, x2, y2 = clipped
+        min_px = max(1, round(min_px * self.px_scale))
         if (x2 - x1) < min_px or (y2 - y1) < min_px:
             return None
+        return clipped
+
+    def _safe_crop(self, frame: np.ndarray, box: Box, min_px: int) -> np.ndarray | None:
+        clipped = self._crop_box(frame, box, min_px)
+        if clipped is None:
+            return None
+        x1, y1, x2, y2 = clipped
         return frame[y1:y2, x1:x2].copy()
 
     def _compute_sample_weight(
@@ -238,7 +288,7 @@ class DemographicEstimator:
         body_crop: np.ndarray,
     ) -> float:
         h, w = frame_shape[:2]
-        m = self.edge_margin_px
+        m = max(1, round(self.edge_margin_px * self.px_scale))
         weight = 3.0 if face_crop is not None else 1.0
 
         bx1, by1, bx2, _ = person.body_box
@@ -263,21 +313,46 @@ class DemographicEstimator:
         tracks: list[TrackedPerson],
         frame_idx: int,
     ) -> dict[int, DemographicEstimate]:
-        pending_ids: list[int] = []
-        pending_faces: list[np.ndarray | None] = []
-        pending_bodies: list[np.ndarray] = []
-        pending_has_face: list[bool] = []
-        pending_weights: list[float] = []
+        """Return the current estimate per track. Inference runs inline, or on the worker when async_inference is on
+        (then the estimates lag by one batch but this call never waits for the model)."""
+        job: _Job | None = None
+        with self._lock:
+            idle = not (self.async_inference and self._busy)  # one job in flight: do not pile up stale crops
+            if idle and time.monotonic() >= self._backoff_until:
+                job = self._schedule(frame, tracks, frame_idx)
+            if job is not None and self.async_inference:
+                self._submit(job)
+                job = None
+        if job is not None:
+            self._run_job(job)
+        with self._lock:
+            return self._assemble(tracks)
 
+    def _schedule(self, frame: np.ndarray, tracks: list[TrackedPerson], frame_idx: int) -> "_Job | None":
+        job = _Job(epoch=self._epoch, frame_idx=frame_idx)
+
+        # Who is due this frame, most urgent first: no estimate yet, then a newly visible face, then the stalest refresh.
+        due: list[tuple[tuple[int, int], TrackedPerson, _IdVoteState, bool]] = []
         for person in tracks:
             st = self._states.setdefault(person.track_id, _IdVoteState())
             has_face = person.face_box is not None
             due_initial = len(st.samples) == 0
             due_interval = (frame_idx - st.last_infer_frame) >= self.infer_interval_frames
-            due_new_face = has_face and not st.had_face_sample
-
+            # Only a face we can actually crop jumps the queue: an uncroppable (tiny/clipped) one would stay "new" forever.
+            due_new_face = (
+                has_face
+                and not st.had_face_sample
+                and self._crop_box(frame, person.face_box, min(12, self.min_crop_px)) is not None
+            )
             if not (due_initial or due_interval or due_new_face):
                 continue
+            rank = 0 if due_initial else (1 if due_new_face else 2)
+            due.append(((rank, st.last_infer_frame), person, st, due_new_face))
+        due.sort(key=lambda d: d[0])
+
+        for _, person, st, due_new_face in due:
+            if len(job.ids) >= self.max_infer_per_frame:
+                break  # the rest stay due and are served on the next frames/batches
 
             body_crop = self._safe_crop(frame, person.body_box, self.min_crop_px)
             if body_crop is None:
@@ -295,27 +370,90 @@ class DemographicEstimator:
                     st.last_infer_frame = frame_idx
                     continue
 
-            pending_ids.append(person.track_id)
-            pending_bodies.append(body_crop)
-            pending_faces.append(face_crop)
-            pending_has_face.append(face_crop is not None)
-            pending_weights.append(sample_w)
+            job.ids.append(person.track_id)
+            job.bodies.append(body_crop)
+            job.faces.append(face_crop)
+            job.has_face.append(face_crop is not None)
+            job.weights.append(sample_w)
+        return job if job.ids else None
 
-        if pending_ids:
-            preds = self._get_backend().predict_batch(pending_faces, pending_bodies)
-            del pending_faces, pending_bodies
-            for tid, has_face, sample_w, (age_val, gender_val) in zip(
-                pending_ids, pending_has_face, pending_weights, preds
-            ):
-                st = self._states[tid]
+    def _run_job(self, job: "_Job") -> None:
+        try:
+            preds = self._get_backend().predict_batch(job.faces, job.bodies)  # the slow part: outside the lock
+        except Exception as exc:
+            with self._lock:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                self._fail_streak += 1
+                wait = min(30.0, self.failure_backoff_sec * 2 ** (self._fail_streak - 1))
+                self._backoff_until = time.monotonic() + wait
+                if job.epoch == self._epoch:  # push the failed tracks behind everyone else so they cannot hog the slot
+                    for tid in job.ids:
+                        st = self._states.get(tid)
+                        if st is not None:
+                            st.last_infer_frame = job.frame_idx
+            raise
+        with self._lock:
+            self.last_error = ""
+            self._fail_streak = 0
+            if job.epoch != self._epoch:
+                return  # reset() ran meanwhile: these ids now belong to a different video/scene
+            for tid, has_face, sample_w, (age_val, gender_val) in zip(job.ids, job.has_face, job.weights, preds):
+                st = self._states.get(tid)
+                if st is None:
+                    continue  # purged while the model was running: do not bring the track back
                 st.samples.append((float(age_val), gender_val, sample_w))
                 if len(st.samples) > self.max_samples_per_id:
-                    st.samples.sort(key=lambda s: s[2], reverse=True)
+                    st.samples.sort(key=lambda sm: sm[2], reverse=True)
                     st.samples = st.samples[: self.max_samples_per_id]
-                st.last_infer_frame = frame_idx
+                st.last_infer_frame = job.frame_idx
                 if has_face:
                     st.had_face_sample = True
 
+    def _submit(self, job: "_Job") -> None:
+        self._busy = True
+        self._idle.clear()
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(target=self._worker_loop, name="demographics-worker", daemon=True)
+            self._worker.start()
+        self._jobs.put(job)
+
+    def _worker_loop(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            try:
+                self._run_job(job)  # the model also loads here on first use, not on the pipeline thread
+            except Exception:  # keep serving later jobs; log at most every 30 s
+                now = time.monotonic()
+                if now - self._last_error_log > 30.0:
+                    self._last_error_log = now
+                    logger.exception("demographic inference failed (will retry on later frames)")
+            finally:
+                with self._lock:
+                    self._busy = False
+                self._idle.set()
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """Block until no inference job is queued or running (mainly for tests and shutdown)."""
+        return self._idle.wait(timeout)
+
+    def close(self) -> None:
+        """Stop the worker thread (after the running job, if any)."""
+        worker, self._worker = self._worker, None
+        if worker is not None and worker.is_alive():
+            self._jobs.put(None)
+            worker.join(timeout=10.0)
+
+    def reset(self) -> None:
+        """Forget every track (source switch). Jobs already running are discarded when they finish."""
+        with self._lock:
+            self._epoch += 1
+            self._states.clear()
+            self._backoff_until = 0.0
+            self._fail_streak = 0
+
+    def _assemble(self, tracks: list[TrackedPerson]) -> dict[int, DemographicEstimate]:
         estimates: dict[int, DemographicEstimate] = {}
         for person in tracks:
             st = self._states.get(person.track_id)
@@ -348,5 +486,6 @@ class DemographicEstimator:
         return estimates
 
     def purge_ids(self, track_ids: list[int]) -> None:
-        for tid in track_ids:
-            self._states.pop(tid, None)
+        with self._lock:
+            for tid in track_ids:
+                self._states.pop(tid, None)

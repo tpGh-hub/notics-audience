@@ -2,6 +2,7 @@ input:
   source: 0
   demo_darken_factor: 1.0
   target_fps: 25.0
+  max_side: 1280  # downscale bigger frames once up front (0 = native)
 
 enhancement:
   enhancer_mode: auto  # auto | clahe_gamma | zero_dce | off
@@ -21,6 +22,7 @@ detector:
   fallback_weights: yolov8n.pt
   device: auto  # auto | cuda | cpu
   conf_thresh: 0.25
+  imgsz: 960  # YOLO input size; 640 misses distant people in 1080p crowds
   tracker_cfg: bytetrack.yaml
   track_buffer: 60
   ioa_threshold: 0.6
@@ -32,9 +34,11 @@ detector:
 demographics:
   model_id: iitolstykh/mivolo_v2
   device: auto
-  infer_interval_frames: 15
+  infer_interval_frames: 15  # minimum; crowds are refreshed more slowly (see max_infer_per_frame)
   max_samples_per_id: 5
   min_crop_px: 24
+  async_inference: true  # MiVOLO on a background thread: the video loop never waits for it
+  max_infer_per_frame: 1  # max people per MiVOLO batch (~14 ms/call + ~20 ms/person); with async off keep it at 1
   age_bounds: [13, 18, 31, 51]  # upper bounds of child|teen|young_adult|adult; above = senior
   bucket_hysteresis_years: 1.5
   max_age_dispersion_years: 12.0
@@ -66,5 +70,5 @@ quality:
   unreliable_after_sec: 5.0
   min_for_demographics: 0.35
   fallback_on_unreliable: true
-  haze_above: 0.45
+  haze_above: 0.35
   noisy_above_sigma: 8.0

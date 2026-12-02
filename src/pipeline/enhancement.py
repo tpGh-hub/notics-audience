@@ -35,7 +35,10 @@ def compute_luminance(
     h, w = frame.shape[:2]
     x1, y1 = min(int(roi_norm[0] * w), w - 1), min(int(roi_norm[1] * h), h - 1)
     x2, y2 = max(int(roi_norm[2] * w), x1 + 1), max(int(roi_norm[3] * h), y1 + 1)
-    v = frame[y1:y2, x1:x2].max(axis=2)
+    # Strided sampling, not resizing: averaging pixels first would lower the brightest-channel value on noisy frames and
+    # make dark_threshold depend on resolution. ~320 samples per side keep a 720p median at ~2 ms (full resolution ~25).
+    step = max(1, -(-max(h, w) // 320))
+    v = frame[y1:y2:step, x1:x2:step].max(axis=2)
     return float(np.median(v) if stat == "median" else v.mean())
 
 

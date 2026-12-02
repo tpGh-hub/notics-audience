@@ -59,6 +59,7 @@ def main() -> None:
         weights=d.weights, fallback_weights=d.fallback_weights, device=d.device, conf_thresh=d.conf_thresh,
         tracker_cfg=d.tracker_cfg, track_buffer=d.track_buffer, track_high_thresh=d.track_high_thresh,
         track_low_thresh=d.track_low_thresh, new_track_thresh=d.new_track_thresh, match_thresh=d.match_thresh,
+        imgsz=d.imgsz,
     )
     e = cfg.enhancement
     enhancers = {

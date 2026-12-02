@@ -55,6 +55,7 @@ class TelemetryPayload(BaseModel):
     health: str = "ok"
     demographics_active: bool = True
     targeting_mode: str = "targeted"
+    demographics_error: str = ""  # last failure of the demographics model, empty when healthy
 
 
 class VideoControlRequest(BaseModel):

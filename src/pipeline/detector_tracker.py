@@ -182,6 +182,8 @@ def pair_faces_to_persons(
 class UltralyticsTrackerBackend:
     """Ultralytics YOLOv8 detector paired with a person-only ByteTrack/BoT-SORT instance."""
 
+    imgsz: int = 960  # overridden per instance by the constructor
+
     def __init__(
         self,
         weights: str = "models/yolov8x_person_face.pt",
@@ -194,6 +196,7 @@ class UltralyticsTrackerBackend:
         track_low_thresh: float = 0.1,
         new_track_thresh: float = 0.25,
         match_thresh: float = 0.8,
+        imgsz: int = 960,
     ) -> None:
         from ultralytics import YOLO
         from ultralytics.cfg import DEFAULT_CFG_DICT
@@ -207,6 +210,7 @@ class UltralyticsTrackerBackend:
         else:
             self.device = device
         self.conf_thresh = conf_thresh
+        self.imgsz = imgsz
         self._supports_quantize = "quantize" in DEFAULT_CFG_DICT
 
         resolved_weights = self._resolve_weights(weights, fallback_weights)
@@ -262,9 +266,12 @@ class UltralyticsTrackerBackend:
     def track(self, frame: np.ndarray) -> tuple[list[dict], list[tuple[Box, float]]]:
         h, w = frame.shape[:2]
         low_conf = min(self.conf_thresh, 0.1)
+        # YOLO letterboxing upscales small frames to imgsz (webcam 640x480 -> 960): cap at the frame's own size.
+        imgsz = min(self.imgsz, -(-max(h, w) // 32) * 32)
         results = self.model.predict(
             frame,
             conf=low_conf,
+            imgsz=imgsz,
             classes=self.target_classes,
             device=self.device,
             verbose=False,
@@ -324,6 +331,7 @@ class PersonFaceTracker:
         track_low_thresh: float = 0.1,
         new_track_thresh: float = 0.25,
         match_thresh: float = 0.8,
+        imgsz: int = 960,
     ) -> None:
         self.ioa_threshold = ioa_threshold
         self._rescue_tracker = _FaceRescueTracker(ttl_frames=track_buffer) if rescue_unmatched_faces else None
@@ -338,6 +346,7 @@ class PersonFaceTracker:
             track_low_thresh=track_low_thresh,
             new_track_thresh=new_track_thresh,
             match_thresh=match_thresh,
+            imgsz=imgsz,
         )
 
     def update(self, frame: np.ndarray) -> list[TrackedPerson]:

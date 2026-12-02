@@ -32,6 +32,11 @@ def dehaze_dcp(frame: np.ndarray, omega: float = 0.9, t0: float = 0.25, patch: i
     guide = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     transmission = np.clip(_guided_filter(guide, transmission.astype(np.float32), radius=8, eps=1e-3), t0, 1.0)
 
-    t_full = cv2.resize(transmission, (w, h), interpolation=cv2.INTER_LINEAR)[..., None]
-    recovered = (frame.astype(np.float32) / 255.0 - airlight) / t_full + airlight
-    return np.clip(recovered * 255.0, 0, 255).astype(np.uint8)
+    # J = (I - A)/t + A in 3 cv2 passes (numpy (H,W,1)*(H,W,3) broadcasting was the hot spot at 1080p).
+    inv_t = (1.0 / cv2.resize(transmission, (w, h), interpolation=cv2.INTER_LINEAR)).astype(np.float32)
+    a255 = tuple(float(v) for v in 255.0 * airlight) + (0.0,)
+    out = cv2.subtract(frame.astype(np.float32), a255)
+    out = cv2.multiply(out, cv2.merge([inv_t, inv_t, inv_t]))
+    out = cv2.add(out, a255)
+    np.clip(out, 0, 255, out=out)
+    return out.astype(np.uint8)

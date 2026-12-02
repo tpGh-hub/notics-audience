@@ -17,20 +17,28 @@ class FrameQuality:
     luminance: float  # median HSV-V inside the ROI, 0-255
     clipped_ratio: float  # fraction of ROI pixels with V > 250
     noise_sigma: float  # ~ true white-noise sigma (MAD vs 3x3 median, x2.5 calibrated on Gaussian noise)
-    haze_score: float  # mean dark channel / 255 (high = hazy or washed out)
+    haze_score: float  # 10th-percentile dark channel / 255: even the darkest regions are bright when hazy
     is_grayscale: bool  # IR / night-vision style frame
     score: float  # 0-1 usability for the vision models
     conditions: tuple[str, ...]
+
+
+def downscale_for_analysis(frame: np.ndarray) -> np.ndarray:
+    """Copy of the frame with its longest side at most _MAX_SIDE px (statistics do not need full resolution)."""
+    h, w = frame.shape[:2]
+    scale = _MAX_SIDE / max(h, w, 1)
+    if scale >= 1:
+        return frame
+    return cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
 
 
 def assess_frame(
     frame: np.ndarray,
     roi_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
     dark_threshold: float = 75.0,
+    haze_above: float = 0.35,
 ) -> FrameQuality:
-    h, w = frame.shape[:2]
-    scale = _MAX_SIDE / max(h, w, 1)
-    small = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA) if scale < 1 else frame
+    small = downscale_for_analysis(frame)
     sh, sw = small.shape[:2]
     rx1, ry1, rx2, ry2 = roi_norm
     x1, y1 = min(int(rx1 * sw), sw - 1), min(int(ry1 * sh), sh - 1)
@@ -43,7 +51,9 @@ def assess_frame(
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     noise_sigma = float(2.5 * np.median(np.abs(gray.astype(np.int16) - cv2.medianBlur(gray, 3).astype(np.int16))))
     dark = cv2.erode(roi.min(axis=2), np.ones((15, 15), np.uint8))
-    haze_score = float(dark.mean() / 255.0)
+    # Percentile, not mean: a bright but clean scene (sunlit wall/sky) has a high MEAN dark channel yet still contains dark
+    # regions. Calibrated per frame on the sample clips: clean <= 0.28, real and synthetic haze >= 0.45.
+    haze_score = float(np.percentile(dark, 10) / 255.0)
     # Grayscale/IR needs BOTH tiny absolute chroma (haze/glare keep a few levels) and tiny chroma relative to brightness
     # (darkened colour video has small absolute chroma but is not IR). Checked on the sample clips: haze/glare/dark 0.2 stay colour.
     chroma = (v.astype(np.int16) - roi.min(axis=2)).astype(np.float32)
@@ -60,7 +70,7 @@ def assess_frame(
             ("low_light", luminance < dark_threshold),
             ("glare", clipped_ratio > 0.08),
             ("noisy", noise_sigma > 8.0),
-            ("haze", haze_score > 0.45 and luminance > 100.0),
+            ("haze", haze_score > haze_above and luminance > 100.0),
             ("grayscale", is_grayscale),
         )
         if hit

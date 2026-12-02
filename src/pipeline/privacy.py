@@ -40,6 +40,17 @@ class PrivacyGuard:
             rx2, ry2 = min(w, rx2), min(h, ry2)
             if rx2 <= rx1 or ry2 <= ry1:
                 continue
-            roi = out[ry1:ry2, rx1:rx2]
-            out[ry1:ry2, rx1:rx2] = cv2.GaussianBlur(roi, (self.blur_kernel, self.blur_kernel), 0)
+            out[ry1:ry2, rx1:rx2] = self._blur(out[ry1:ry2, rx1:rx2])
         return out
+
+    def _blur(self, roi: np.ndarray) -> np.ndarray:
+        """Gaussian blur computed at reduced resolution: same sigma, ~8x cheaper (matters with dozens of faces)."""
+        k = self.blur_kernel
+        sigma = 0.3 * ((k - 1) * 0.5 - 1) + 0.8  # what GaussianBlur(sigma=0) derives from the kernel size
+        rh, rw = roi.shape[:2]
+        f = max(1, min(int(sigma / 2), min(rh, rw) // 4))
+        if f == 1:
+            return cv2.GaussianBlur(roi, (k, k), 0)
+        small = cv2.resize(roi, (rw // f, rh // f), interpolation=cv2.INTER_AREA)
+        small = cv2.GaussianBlur(small, (max(3, (k // f) | 1),) * 2, sigma / f)
+        return cv2.resize(small, (rw, rh), interpolation=cv2.INTER_LINEAR)

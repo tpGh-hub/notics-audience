@@ -150,6 +150,7 @@ class AnalyticsPipeline:
                 track_low_thresh=self.cfg.detector.track_low_thresh,
                 new_track_thresh=self.cfg.detector.new_track_thresh,
                 match_thresh=self.cfg.detector.match_thresh,
+                imgsz=self.cfg.detector.imgsz,
             )
         return self._tracker
 
@@ -161,6 +162,8 @@ class AnalyticsPipeline:
                 infer_interval_frames=self.cfg.demographics.infer_interval_frames,
                 max_samples_per_id=self.cfg.demographics.max_samples_per_id,
                 min_crop_px=self.cfg.demographics.min_crop_px,
+                max_infer_per_frame=self.cfg.demographics.max_infer_per_frame,
+                async_inference=self.cfg.demographics.async_inference,
                 age_bounds=self.cfg.demographics.age_bounds,
                 bucket_hysteresis_years=self.cfg.demographics.bucket_hysteresis_years,
                 max_age_dispersion_years=self.cfg.demographics.max_age_dispersion_years,
@@ -254,26 +257,42 @@ class AnalyticsPipeline:
         now_ts = time.monotonic()
         now_iso = datetime.now(timezone.utc).isoformat()
         is_video_file, pos_sec, dur_sec, _ = meta
+        max_side = self.cfg.input.max_side
+        big = max(raw_frame.shape[:2])
+        px_scale = 1.0
+        if max_side and big > max_side:  # enhancement/blur cost scales with pixels; detector input is capped anyway
+            scale = px_scale = max_side / big
+            raw_frame = cv2.resize(
+                raw_frame, (round(raw_frame.shape[1] * scale), round(raw_frame.shape[0] * scale)), interpolation=cv2.INTER_AREA
+            )
 
         qcfg = self.cfg.quality
         roi = self.cfg.engagement.roi_norm
-        raw_q = assess_frame(raw_frame, roi, self.cfg.enhancement.dark_threshold)
+        raw_q = assess_frame(raw_frame, roi, self.cfg.enhancement.dark_threshold, qcfg.haze_above)
         enh = self.enhancer.enhance(raw_frame, quality=raw_q)
         lum = round(enh.luminance, 1)
         is_low_light = enh.is_low_light
         enh_mode_used = enh.mode_used
         work_frame = enh.frame
         # Health follows the *enhanced* frame: a dark scene the enhancer recovers is still usable.
-        enh_q = assess_frame(work_frame, roi, self.cfg.enhancement.dark_threshold)
+        # Nothing was enhanced (the enhancer returned the very same frame): the first assessment already describes it.
+        if work_frame is raw_frame:
+            enh_q = raw_q
+        else:
+            enh_q = assess_frame(work_frame, roi, self.cfg.enhancement.dark_threshold, qcfg.haze_above)
         health = self._health.update(enh_q.score, now_ts)
         demographics_active = enh_q.score >= qcfg.min_for_demographics
         fallback = qcfg.fallback_on_unreliable and health == "unreliable"
 
         tracks = self._get_tracker().update(work_frame)
+        self.engagement.px_scale = px_scale
         summary = self.engagement.update(tracks, work_frame.shape[:2], now_ts=now_ts)
         if demographics_active:
             demo_frame = raw_frame if self.cfg.enhancement.apply_to == "detector_only" else work_frame
-            demo_est = self._get_demographics().process(demo_frame, tracks, self._frame_idx)
+            demographics = self._get_demographics()
+            if hasattr(demographics, "px_scale"):
+                demographics.px_scale = px_scale
+            demo_est = demographics.process(demo_frame, tracks, self._frame_idx)
         else:  # keep what we already know about people still in view; run no new inference on a bad frame
             present = {t.track_id for t in tracks}
             demo_est = {tid: est for tid, est in self._latest_demos.items() if tid in present}
@@ -346,6 +365,7 @@ class AnalyticsPipeline:
                 health=health,
                 demographics_active=demographics_active,
                 targeting_mode="fallback" if fallback else "targeted",
+                demographics_error=str(getattr(self._demographics, "last_error", "") or ""),
             )
             telemetry_out = self._latest_telemetry
 
@@ -461,8 +481,11 @@ class AnalyticsPipeline:
         self.engagement.reset()
         self._health.reset()
         self.enhancer.reset()
-        if self._demographics is not None and hasattr(self._demographics, "_states"):
-            self._demographics._states.clear()
+        if self._demographics is not None:
+            if hasattr(self._demographics, "reset"):
+                self._demographics.reset()  # also discards a batch still running on the worker
+            elif hasattr(self._demographics, "_states"):
+                self._demographics._states.clear()
         self._last_flushed_visitors = 0
         self._latest_summary = None
         self._latest_demos = {}
@@ -657,3 +680,6 @@ class AnalyticsPipeline:
         if self._thread is None or not self._thread.is_alive():
             with self._source_lock:
                 self._release_source_locked()
+            # After the pipeline thread has stopped, so it cannot start a new worker behind our back.
+            if self._demographics is not None and hasattr(self._demographics, "close"):
+                self._demographics.close()

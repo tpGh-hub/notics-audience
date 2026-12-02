@@ -44,6 +44,8 @@ class _InternalState:
 class EngagementTracker:
     """Computes ROI dwell time, attention, and line crossings with automatic TTL memory purge."""
 
+    px_scale: float = 1.0  # runner sets this when it downscales frames, so pixel thresholds keep their native meaning
+
     def __init__(
         self,
         roi_norm: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 1.0),
@@ -75,7 +77,8 @@ class EngagementTracker:
             return False
         fw = person.face_box[2] - person.face_box[0]
         fh = person.face_box[3] - person.face_box[1]
-        return fw >= self.min_face_attention_px and fh >= self.min_face_attention_px
+        need = max(1, round(self.min_face_attention_px * self.px_scale))
+        return fw >= need and fh >= need
 
     def update(
         self,

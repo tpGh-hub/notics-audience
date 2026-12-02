@@ -13,6 +13,15 @@ class InputConfig(BaseModel):
     source: int | str = 0
     demo_darken_factor: float = Field(default=1.0, ge=0.1, le=1.0)
     target_fps: float = Field(default=25.0, gt=0.0, le=120.0)
+    # Frames larger than this (longest side) are downscaled once up front; enhancement cost scales with pixels. 0 = native.
+    max_side: int = 1280
+
+    @field_validator("max_side")
+    @classmethod
+    def _max_side_ok(cls, v: int) -> int:
+        if v != 0 and not 320 <= v <= 7680:
+            raise ValueError("max_side must be 0 (native) or between 320 and 7680")
+        return v
 
 
 class EnhancementConfig(BaseModel):
@@ -35,6 +44,7 @@ class DetectorConfig(BaseModel):
     fallback_weights: str = "yolov8n.pt"
     device: Literal["auto", "cuda", "cpu"] = "auto"
     conf_thresh: float = Field(default=0.25, ge=0.05, le=0.95)
+    imgsz: int = Field(default=960, ge=320, le=2560)  # YOLO input size; 640 misses distant people in 1080p crowds
     tracker_cfg: str = "bytetrack.yaml"
     track_buffer: int = Field(default=60, ge=10, le=300)
     ioa_threshold: float = Field(default=0.6, ge=0.1, le=1.0)
@@ -47,9 +57,16 @@ class DetectorConfig(BaseModel):
 class DemographicsConfig(BaseModel):
     model_id: str = "iitolstykh/mivolo_v2"
     device: Literal["auto", "cuda", "cpu"] = "auto"
+    # Minimum frames between refreshes of one person; with max_infer_per_frame small and a crowd it takes longer, and
+    # fail-closed restricted ads stay blocked until a crowd's first estimates arrive.
     infer_interval_frames: int = Field(default=15, ge=1, le=300)
     max_samples_per_id: int = Field(default=5, ge=1, le=50)
     min_crop_px: int = Field(default=24, ge=8, le=256)
+    # Run MiVOLO on a background thread so the video loop never waits for it (estimates lag by one batch).
+    async_inference: bool = True
+    # Max people per MiVOLO batch. A call costs ~14 ms + ~20 ms/person: with async_inference off, big batches stall the
+    # loop for 0.5 s+ in crowds (use 1); with it on, a bigger batch only delays the next refresh, and is more efficient.
+    max_infer_per_frame: int = Field(default=1, ge=1, le=64)
     # Upper bounds of child/teen/young_adult/adult; everything above is "senior". Bucket names stay fixed.
     age_bounds: tuple[float, float, float, float] = (13.0, 18.0, 31.0, 51.0)
     bucket_hysteresis_years: float = Field(default=1.5, ge=0.0, le=10.0)
@@ -100,7 +117,7 @@ class QualityConfig(BaseModel):
     unreliable_after_sec: float = Field(default=5.0, ge=0.0, le=300.0)
     min_for_demographics: float = Field(default=0.35, ge=0.0, le=1.0)
     fallback_on_unreliable: bool = True
-    haze_above: float = Field(default=0.45, ge=0.0, le=1.0)
+    haze_above: float = Field(default=0.35, ge=0.0, le=1.0)  # on the 10th-percentile dark channel, see quality.py
     noisy_above_sigma: float = Field(default=8.0, ge=0.0, le=100.0)
 
 
