@@ -54,6 +54,7 @@ class FrameSource:
             max(0, int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)) if self.is_file else 0
         )
         self._current_frame_pos = 0
+        self.just_looped = False
 
     @property
     def duration_sec(self) -> float:
@@ -76,10 +77,12 @@ class FrameSource:
         target_frame = max(0, min(self.total_frames - 1, int(round(clamped * self.fps))))
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, target_frame)
         self._current_frame_pos = target_frame
+        self.just_looped = False
         return self.position_sec
 
     def read(self) -> np.ndarray | None:
         """Read next frame into RAM, applying synthetic darkener if configured."""
+        self.just_looped = False
         ok, frame = self._cap.read()
         if not ok or frame is None:
             if self.is_file and self._frames_read == 0:
@@ -90,6 +93,7 @@ class FrameSource:
                 ok, frame = self._cap.read()
                 if not ok or frame is None:
                     raise FrameSourceError(f"Unable to loop video source: {self.source}")
+                self.just_looped = True
             elif not self.is_file:
                 self._consecutive_failures += 1
                 if self._consecutive_failures >= self.max_consecutive_failures:

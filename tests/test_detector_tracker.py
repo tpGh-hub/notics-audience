@@ -182,3 +182,58 @@ def test_tracker_thresholds_reach_bytetrack_args(monkeypatch):
         0.2,
         0.7,
     )
+
+
+def test_person_face_tracker_reset_clears_rescue_and_backend_state():
+    import torch
+    from ultralytics.engine.results import Boxes
+    from ultralytics.trackers.byte_tracker import BYTETracker
+    from ultralytics.utils import IterableSimpleNamespace, YAML
+    from ultralytics.utils.checks import check_yaml
+    from src.pipeline.detector_tracker import UltralyticsTrackerBackend
+
+    class FakeResult:
+        def __init__(self, boxes):
+            self.boxes = boxes
+
+    backend = UltralyticsTrackerBackend.__new__(UltralyticsTrackerBackend)
+    backend.device = "cpu"
+    backend.conf_thresh = 0.25
+    backend.person_cls = 0
+    backend.face_cls = 1
+    backend.target_classes = [0, 1]
+    backend.imgsz = 640
+    bt_cfg = IterableSimpleNamespace(**YAML.load(check_yaml("bytetrack.yaml")))
+    backend.byte_tracker = BYTETracker(bt_cfg)
+
+    box_person = Boxes(torch.tensor([[10, 10, 100, 200, 0.9, 0]], dtype=torch.float32), orig_shape=(240, 320))
+    box_unmatched_face = Boxes(torch.tensor([[200, 30, 250, 80, 0.9, 1]], dtype=torch.float32), orig_shape=(240, 320))
+
+    class SeqYOLO:
+        def __init__(self):
+            self.step = 0
+
+        def predict(self, frame, **kwargs):
+            self.step += 1
+            if self.step == 1:
+                return [FakeResult(box_person)]
+            return [FakeResult(box_unmatched_face)]
+
+    backend.model = SeqYOLO()
+    tracker = PersonFaceTracker(weights="unused", device="cpu", rescue_unmatched_faces=True, backend=backend)
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+
+    r1 = tracker.update(frame)
+    r2 = tracker.update(frame)
+    assert [p.track_id for p in r1] == [1]
+    assert [p.track_id for p in r2] == [-1]
+
+    tracker.reset()
+    assert backend.byte_tracker.tracked_stracks == []
+    assert backend.byte_tracker.lost_stracks == []
+
+    backend.model.step = 0
+    r3 = tracker.update(frame)
+    r4 = tracker.update(frame)
+    assert [p.track_id for p in r3] == [1]
+    assert [p.track_id for p in r4] == [-1]

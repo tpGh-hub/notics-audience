@@ -190,7 +190,7 @@ class AnalyticsPipeline:
         fps = float(getattr(self._source, "fps", self.cfg.input.target_fps))
         return (is_file, pos, dur, fps)
 
-    def _read_next_frame(self) -> tuple[np.ndarray | None, tuple[bool, float, float, float]]:
+    def _read_next_frame(self) -> tuple[np.ndarray | None, tuple[bool, float, float, float], bool]:
         with self._source_lock:
             if self._source is None:
                 self._source = self._source_factory(
@@ -204,10 +204,11 @@ class AnalyticsPipeline:
             except FrameSourceError:
                 self._release_source_locked()
                 raise
+            looped = bool(getattr(self._source, "just_looped", False))
             meta = self._source_meta()
             if frame is None and not meta[0]:
                 self._release_source_locked()
-            return frame, meta
+            return frame, meta, looped
 
     @staticmethod
     def format_track_label(
@@ -384,7 +385,7 @@ class AnalyticsPipeline:
         now_iso = datetime.now(timezone.utc).isoformat()
 
         try:
-            raw_frame, meta = self._read_next_frame()
+            raw_frame, meta, looped = self._read_next_frame()
         except FrameSourceError as exc:
             with self._lock:
                 self._latest_telemetry = self._latest_telemetry.model_copy(
@@ -415,6 +416,11 @@ class AnalyticsPipeline:
                     }
                 )
                 return self._latest_telemetry
+
+        if looped:
+            self.flush_rollup(force=True)
+            with self._lock:
+                self._reset_tracking_state_locked()
 
         return self._process_frame(raw_frame, meta, t_start)
 
@@ -484,12 +490,15 @@ class AnalyticsPipeline:
         self.engagement.reset()
         self._health.reset()
         self.enhancer.reset()
+        if self._tracker is not None and hasattr(self._tracker, "reset"):
+            self._tracker.reset()
         if self._demographics is not None:
             if hasattr(self._demographics, "reset"):
                 self._demographics.reset()  # also discards a batch still running on the worker
             elif hasattr(self._demographics, "_states"):
                 self._demographics._states.clear()
         self._last_flushed_visitors = 0
+        self._low_light_samples.clear()
         self._latest_summary = None
         self._latest_demos = {}
 

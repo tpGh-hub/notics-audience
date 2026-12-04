@@ -197,3 +197,21 @@ def test_detector_only_passes_raw_frame_to_demographics(tmp_path):
         means[mode] = seen["mean"]
     assert means["both"] > means["detector_only"] + 10
     assert abs(means["detector_only"] - 20.0) < 1.0
+
+
+def test_frame_source_sets_just_looped_only_on_wrap(tmp_path):
+    import cv2
+
+    video_path = tmp_path / "loop_test.mp4"
+    writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+    for i in range(3):
+        writer.write(np.full((120, 160, 3), 40 + i * 20, dtype=np.uint8))
+    writer.release()
+
+    with FrameSource(source=str(video_path), loop_video=True) as src:
+        flags = []
+        for _ in range(5):
+            frame = src.read()
+            assert frame is not None
+            flags.append(src.just_looped)
+        assert flags == [False, False, False, True, False]

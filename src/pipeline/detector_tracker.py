@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -120,6 +121,12 @@ class _FaceRescueTracker:
         for tid in stale:
             del self._active[tid]
         return assigned
+
+    def reset(self) -> None:
+        """Clear rescued face tracks and reset the negative ID sequence."""
+        self._next_id = -1
+        self._frame_num = 0
+        self._active.clear()
 
 
 def pair_faces_to_persons(
@@ -312,6 +319,10 @@ class UltralyticsTrackerBackend:
 
         return persons, faces
 
+    def reset(self) -> None:
+        """Clear active, lost, and removed tracks in the underlying tracker."""
+        self.byte_tracker.reset()
+
 
 class PersonFaceTracker:
     """High-level tracker returning face-paired TrackedPerson items per frame."""
@@ -333,6 +344,7 @@ class PersonFaceTracker:
         match_thresh: float = 0.8,
         imgsz: int = 960,
     ) -> None:
+        self._lock = threading.Lock()
         self.ioa_threshold = ioa_threshold
         self._rescue_tracker = _FaceRescueTracker(ttl_frames=track_buffer) if rescue_unmatched_faces else None
         self.backend = backend or UltralyticsTrackerBackend(
@@ -349,23 +361,32 @@ class PersonFaceTracker:
             imgsz=imgsz,
         )
 
+    def reset(self) -> None:
+        """Reset person and face-rescue tracker states on source switch, seek, or loop."""
+        with self._lock:
+            if self._rescue_tracker is not None:
+                self._rescue_tracker.reset()
+            if hasattr(self.backend, "reset"):
+                self.backend.reset()
+
     def update(self, frame: np.ndarray) -> list[TrackedPerson]:
-        h, w = frame.shape[:2]
-        persons, faces = self.backend.track(frame)
-        clamped_persons: list[dict] = []
-        for p in persons:
-            clipped = clamp_box(p["body_box"], width=w, height=h)
-            if clipped is not None:
-                clamped_persons.append({**p, "body_box": clipped})
-        clamped_faces: list[tuple[Box, float]] = []
-        for f_box, f_conf in faces:
-            clipped = clamp_box(f_box, width=w, height=h)
-            if clipped is not None:
-                clamped_faces.append((clipped, f_conf))
-        return pair_faces_to_persons(
-            clamped_persons,
-            clamped_faces,
-            ioa_threshold=self.ioa_threshold,
-            frame_shape=(h, w),
-            rescue_tracker=self._rescue_tracker,
-        )
+        with self._lock:
+            h, w = frame.shape[:2]
+            persons, faces = self.backend.track(frame)
+            clamped_persons: list[dict] = []
+            for p in persons:
+                clipped = clamp_box(p["body_box"], width=w, height=h)
+                if clipped is not None:
+                    clamped_persons.append({**p, "body_box": clipped})
+            clamped_faces: list[tuple[Box, float]] = []
+            for f_box, f_conf in faces:
+                clipped = clamp_box(f_box, width=w, height=h)
+                if clipped is not None:
+                    clamped_faces.append((clipped, f_conf))
+            return pair_faces_to_persons(
+                clamped_persons,
+                clamped_faces,
+                ioa_threshold=self.ioa_threshold,
+                frame_shape=(h, w),
+                rescue_tracker=self._rescue_tracker,
+            )

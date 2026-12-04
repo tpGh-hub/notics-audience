@@ -336,3 +336,82 @@ def test_i18n_script_is_served_with_vietnamese_labels(tmp_path):
     assert body.status_code == 200
     assert "Người cao tuổi" in body.text and "Không xác định" in body.text
     assert "/static/i18n.js" in client.get("/").text
+
+
+def test_pipeline_resets_tracker_on_source_switch_seek_and_loop(tmp_path):
+    import cv2
+    import numpy as np
+    from src.api.schemas import RuntimeConfigPatch, VideoControlRequest
+    from src.pipeline.detector_tracker import TrackedPerson
+    from src.pipeline.runner import AnalyticsPipeline
+
+    v1 = tmp_path / "v1.mp4"
+    v2 = tmp_path / "v2.mp4"
+    for p in (v1, v2):
+        w = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+        for _ in range(3):
+            w.write(np.full((120, 160, 3), 90, dtype=np.uint8))
+        w.release()
+
+    class CountingTracker:
+        def __init__(self):
+            self.resets = 0
+
+        def update(self, frame):
+            return [TrackedPerson(1, (20, 10, 80, 110), 0.9, None, None)]
+
+        def reset(self):
+            self.resets += 1
+
+    class CountingDemo:
+        def __init__(self):
+            self.resets = 0
+
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+        def reset(self):
+            self.resets += 1
+
+    cfg = AppConfig()
+    cfg.input.source = str(v1)
+    cfg.storage.db_path = str(tmp_path / "reset_loop.db")
+    cfg.storage.flush_interval_sec = 60.0
+    tracker = CountingTracker()
+    demo = CountingDemo()
+    pipe = AnalyticsPipeline(cfg, tracker=tracker, demographics=demo)
+
+    # Read all 3 frames of v1, then loop on frame 4
+    for _ in range(3):
+        t = pipe.step_once()
+        assert t.unique_visitors_total == 1
+    assert tracker.resets == 0
+
+    t_loop = pipe.step_once()
+    assert tracker.resets == 1
+    assert demo.resets == 1
+    assert t_loop.unique_visitors_total == 1
+    # Completed loop's visitor count was flushed to DB before resetting
+    assert pipe.db.get_totals()["total_visitors_logged"] == 1
+
+    # Seek resets tracker
+    pipe.control_video(VideoControlRequest(action="seek", position_sec=0.1))
+    assert tracker.resets == 2
+    assert demo.resets == 2
+
+    # Source switch resets tracker
+    pipe.update_config(RuntimeConfigPatch(source=str(v2)))
+    assert tracker.resets == 3
+    assert demo.resets == 3
+
+    # End-of-stream followed by play resets tracker
+    pipe.control_video(VideoControlRequest(action="set_loop", loop=False))
+    while pipe.step_once().status != "end_of_stream":
+        pass
+    pipe.control_video(VideoControlRequest(action="play"))
+    assert tracker.resets == 4
+    assert demo.resets == 4
+    pipe.stop()
