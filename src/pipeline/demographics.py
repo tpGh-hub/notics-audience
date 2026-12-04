@@ -80,7 +80,9 @@ class DemographicEstimate:
 
 @dataclass(slots=True)
 class _IdVoteState:
-    samples: list[tuple[float, str, float]] = field(default_factory=list)
+    # (age, gender, weight, gender confidence, face crop used)
+    samples: list[tuple[float, str, float, float, bool]] = field(default_factory=list)
+    recovery_tries: int = 0  # extra samples taken while the track still lacks enough confident gender votes
     current_bucket: str | None = None
     last_infer_frame: int = -10_000
     had_face_sample: bool = False
@@ -141,12 +143,20 @@ class MiVOLOBackend:
         self.model.eval()
         self.dtype = dtype
 
-    @torch.inference_mode()
     def predict_batch(
         self,
         face_crops: list[np.ndarray | None],
         body_crops: list[np.ndarray],
     ) -> list[tuple[float, str]]:
+        return [(age, gender) for age, gender, _ in self.predict_batch_conf(face_crops, body_crops)]
+
+    @torch.inference_mode()
+    def predict_batch_conf(
+        self,
+        face_crops: list[np.ndarray | None],
+        body_crops: list[np.ndarray],
+    ) -> list[tuple[float, str, float]]:
+        """(age, gender, gender_confidence) per crop; confidence = 2*p(chosen class) - 1 in [0, 1], 0 when unknown."""
         if not body_crops:
             return []
 
@@ -174,18 +184,27 @@ class MiVOLOBackend:
             else:
                 gender_probs = [1 if float(v) >= 0.5 else 0 for v in g_tensor.view(-1).tolist()]
 
-        results: list[tuple[float, str]] = []
+        chosen_p = None
+        if hasattr(outputs, "gender_probs"):  # probability of the predicted class (softmax over the two logits)
+            chosen_p = outputs.gender_probs.detach().float().cpu().view(-1).tolist()
+        results: list[tuple[float, str, float]] = []
         id2label = getattr(self.config, "gender_id2label", None) or getattr(
             self.config, "id2label", {0: "male", 1: "female"}
         )
         # No gender output (or an unrecognised label) means "unknown", never a silent default to male.
-        for age_val, g_idx in zip(ages, gender_probs or [None] * len(ages)):
+        for i, (age_val, g_idx) in enumerate(zip(ages, gender_probs or [None] * len(ages))):
             label = ""
             if g_idx is not None:
                 idx_int = int(g_idx)
                 label = str(id2label.get(idx_int, id2label.get(str(idx_int), ""))).lower()
             gender = "female" if "female" in label else ("male" if "male" in label else "unknown")
-            results.append((max(1.0, min(100.0, float(age_val))), gender))
+            if gender == "unknown":
+                conf = 0.0
+            elif chosen_p is not None and i < len(chosen_p):
+                conf = max(0.0, min(1.0, 2.0 * float(chosen_p[i]) - 1.0))
+            else:
+                conf = 1.0  # backend gives no probability: do not gate on it
+            results.append((max(1.0, min(100.0, float(age_val))), gender, conf))
         return results
 
 
@@ -224,7 +243,17 @@ class DemographicEstimator:
         max_infer_per_frame: int = 64,
         async_inference: bool = False,
         failure_backoff_sec: float = 1.0,
+        gender_min_confidence: float = 0.0,
+        min_gender_samples: int = 1,
+        gender_body_min_confidence: float = 0.0,
     ) -> None:
+        # Body-only crops can be confidently wrong (measured: 0.75 female on a man whose face gave 0.99 male), so they
+        # may need a stricter confidence than face samples.
+        self.gender_body_min_confidence = gender_body_min_confidence
+        # A sample votes for gender only if its confidence is high enough; gender needs min_gender_samples such votes
+        # (age still uses every sample). Defaults keep the old behaviour for direct users; the config sets stricter ones.
+        self.gender_min_confidence = gender_min_confidence
+        self.min_gender_samples = min_gender_samples
         self.max_infer_per_frame = max_infer_per_frame
         self.async_inference = async_inference
         # One lock guards _states/_epoch/_busy: scheduling, the worker applying results, estimates, purge and reset.
@@ -260,6 +289,17 @@ class DemographicEstimator:
         if self._backend is None:
             self._backend = MiVOLOBackend(model_id=self.model_id, device=self.device)
         return self._backend
+
+    def _is_vote(self, sample: tuple[float, str, float, float, bool]) -> bool:
+        """Does this sample count as a gender vote (a real label with enough confidence for its input type)?"""
+        _, gender, _, conf, used_face = sample
+        if gender not in ("male", "female"):
+            return False
+        need = self.gender_min_confidence if used_face else max(self.gender_min_confidence, self.gender_body_min_confidence)
+        return conf >= need
+
+    def _votes_needed(self) -> int:
+        return max(1, min(self.min_gender_samples, self.max_samples_per_id))  # never more than the track can hold
 
     def _crop_box(self, frame: np.ndarray, box: Box, min_px: int) -> Box | None:
         """The in-frame box if it is big enough to crop, else None (no pixels copied)."""
@@ -305,7 +345,11 @@ class DemographicEstimator:
         gray = cv2.cvtColor(ref_crop, cv2.COLOR_BGR2GRAY)
         lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
         sharp_factor = max(0.4, min(1.5, lap_var / 100.0))
-        return round(weight * sharp_factor, 4)
+        # Laplacian variance peaks on tiny noisy crops, so scale faces by size: a 16 px face counts a third of a 48 px+ one.
+        size_factor = 1.0
+        if face_crop is not None:
+            size_factor = max(0.25, min(1.0, min(face_crop.shape[:2]) / (48.0 * self.px_scale)))
+        return round(weight * sharp_factor * size_factor, 4)
 
     def process(
         self,
@@ -366,9 +410,16 @@ class DemographicEstimator:
             sample_w = self._compute_sample_weight(frame.shape[:2], person, face_crop, body_crop)
             if len(st.samples) >= self.max_samples_per_id:
                 min_kept_w = min(s[2] for s in st.samples)
-                if not due_new_face and sample_w <= min_kept_w * 1.15:
+                # Still short of confident gender votes: keep trying (bounded) even with an unremarkable sample.
+                short = (
+                    sum(self._is_vote(s) for s in st.samples) < self._votes_needed()
+                    and st.recovery_tries < self.max_samples_per_id
+                )
+                if not due_new_face and not short and sample_w <= min_kept_w * 1.15:
                     st.last_infer_frame = frame_idx
                     continue
+                if short:
+                    st.recovery_tries += 1
 
             job.ids.append(person.track_id)
             job.bodies.append(body_crop)
@@ -379,7 +430,10 @@ class DemographicEstimator:
 
     def _run_job(self, job: "_Job") -> None:
         try:
-            preds = self._get_backend().predict_batch(job.faces, job.bodies)  # the slow part: outside the lock
+            backend = self._get_backend()
+            with_conf = getattr(backend, "predict_batch_conf", None)  # the slow part below runs outside the lock
+            raw = with_conf(job.faces, job.bodies) if with_conf else backend.predict_batch(job.faces, job.bodies)
+            preds = [(p[0], p[1], p[2] if len(p) > 2 else 1.0) for p in raw]
         except Exception as exc:
             with self._lock:
                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -397,13 +451,16 @@ class DemographicEstimator:
             self._fail_streak = 0
             if job.epoch != self._epoch:
                 return  # reset() ran meanwhile: these ids now belong to a different video/scene
-            for tid, has_face, sample_w, (age_val, gender_val) in zip(job.ids, job.has_face, job.weights, preds):
+            for tid, has_face, sample_w, (age_val, gender_val, gender_conf) in zip(
+                job.ids, job.has_face, job.weights, preds
+            ):
                 st = self._states.get(tid)
                 if st is None:
                     continue  # purged while the model was running: do not bring the track back
-                st.samples.append((float(age_val), gender_val, sample_w))
+                st.samples.append((float(age_val), gender_val, sample_w, float(gender_conf), has_face))
                 if len(st.samples) > self.max_samples_per_id:
-                    st.samples.sort(key=lambda sm: sm[2], reverse=True)
+                    # Voters first, then weight: a heavy non-voting sample must not push out a confident vote.
+                    st.samples.sort(key=lambda sm: (self._is_vote(sm), sm[2]), reverse=True)
                     st.samples = st.samples[: self.max_samples_per_id]
                 st.last_infer_frame = job.frame_idx
                 if has_face:
@@ -461,9 +518,12 @@ class DemographicEstimator:
                 continue
             med_age = _weighted_median([(s[0], s[2]) for s in st.samples])
             gender_weights: dict[str, float] = {}
-            for _, g_label, w in st.samples:
-                gender_weights[g_label] = gender_weights.get(g_label, 0.0) + w
-            top_gender, top_w = max(gender_weights.items(), key=lambda kv: kv[1])
+            n_votes = 0
+            for sample in st.samples:
+                if self._is_vote(sample):
+                    gender_weights[sample[1]] = gender_weights.get(sample[1], 0.0) + sample[2]
+                    n_votes += 1
+            top_gender, top_w = max(gender_weights.items(), key=lambda kv: kv[1]) if gender_weights else ("unknown", 0.0)
             total_w = sum(gender_weights.values())
             age_dispersion = _weighted_median([(abs(s[0] - med_age), s[2]) for s in st.samples])
             enough = len(st.samples) >= self.min_samples_for_estimate
@@ -474,7 +534,9 @@ class DemographicEstimator:
                 st.current_bucket = bucket
             else:
                 bucket = "unknown"  # samples disagree or too few: abstain, keep hysteresis state untouched
-            if not enough or (total_w > 0 and top_w / total_w < self.min_gender_vote_share):
+            if not enough or n_votes < self._votes_needed() or (
+                total_w > 0 and top_w / total_w < self.min_gender_vote_share
+            ):
                 top_gender = "unknown"
             estimates[person.track_id] = DemographicEstimate(
                 age=round(med_age, 1),

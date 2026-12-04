@@ -74,6 +74,13 @@ class DemographicsConfig(BaseModel):
     max_age_dispersion_years: float = Field(default=12.0, ge=1.0, le=60.0)
     min_gender_vote_share: float = Field(default=0.7, ge=0.5, le=1.0)
     min_samples_for_estimate: int = Field(default=1, ge=1, le=50)
+    # Gender is the weakest output (near chance on small body-only crops in crowds), so it needs confident evidence:
+    # a sample votes only if 2*p-1 >= gender_min_confidence, and at least min_gender_samples samples must vote.
+    # Age keeps using every sample. Unknown gender is handled safely by the ad engine.
+    gender_min_confidence: float = Field(default=0.6, ge=0.0, le=1.0)
+    min_gender_samples: int = Field(default=2, ge=1, le=20)
+    # Stricter bar for body-only samples (no face crop): a body can look confidently like the wrong gender.
+    gender_body_min_confidence: float = Field(default=0.9, ge=0.0, le=1.0)
 
     @field_validator("age_bounds")
     @classmethod
