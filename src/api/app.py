@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 import shutil
+import uuid
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -120,7 +121,9 @@ def create_app(
 
         upload_dir = Path("data/uploads")
         upload_dir.mkdir(parents=True, exist_ok=True)
-        dest_path = upload_dir / f"active_demo{ext}"
+        # A fresh name each time: rewriting the file the running capture has open corrupts its frames, and an unchanged
+        # path would not even make update_config reopen the source.
+        dest_path = upload_dir / f"active_demo_{uuid.uuid4().hex[:8]}{ext}"
         try:
             with dest_path.open("wb") as out_f:
                 shutil.copyfileobj(file.file, out_f)
@@ -132,6 +135,13 @@ def create_app(
         except FrameSourceError as exc:
             dest_path.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        for old in upload_dir.glob("active_demo*"):  # the old capture is released now; keep only the new demo file
+            if old != dest_path:
+                try:
+                    old.unlink(missing_ok=True)
+                except OSError:  # still locked by something else: leave it, the upload itself succeeded
+                    pass
 
         return {
             "ok": True,

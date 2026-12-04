@@ -66,7 +66,8 @@ class DemographicsConfig(BaseModel):
     async_inference: bool = True
     # Max people per MiVOLO batch. A call costs ~14 ms + ~20 ms/person: with async_inference off, big batches stall the
     # loop for 0.5 s+ in crowds (use 1); with it on, a bigger batch only delays the next refresh, and is more efficient.
-    max_infer_per_frame: int = Field(default=1, ge=1, le=64)
+    # Default 8: with 1 a crowd of 36 got a gender for 6 people in 300 frames, with 8 for 11-12, at ~15-20% lower FPS (18 -> 15).
+    max_infer_per_frame: int = Field(default=8, ge=1, le=64)
     # Upper bounds of child/teen/young_adult/adult; everything above is "senior". Bucket names stay fixed.
     age_bounds: tuple[float, float, float, float] = (13.0, 18.0, 31.0, 51.0)
     bucket_hysteresis_years: float = Field(default=1.5, ge=0.0, le=10.0)

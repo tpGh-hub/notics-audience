@@ -38,7 +38,7 @@ demographics:
   max_samples_per_id: 5
   min_crop_px: 24
   async_inference: true  # MiVOLO on a background thread: the video loop never waits for it
-  max_infer_per_frame: 1  # max people per MiVOLO batch (~14 ms/call + ~20 ms/person); with async off keep it at 1
+  max_infer_per_frame: 8  # max people per MiVOLO batch (~14 ms/call + ~20 ms/person); with async off set it to 1
   age_bounds: [13, 18, 31, 51]  # upper bounds of child|teen|young_adult|adult; above = senior
   bucket_hysteresis_years: 1.5
   max_age_dispersion_years: 12.0

@@ -135,6 +135,57 @@ def test_upload_video_switches_source_and_rejects_bad_extensions(tmp_path, monke
     pipe.stop()
 
 
+def test_reupload_never_overwrites_the_file_the_running_source_reads(tmp_path, monkeypatch):
+    """Uploading used to rewrite data/uploads/active_demo.<ext> in place while the capture still had it open
+    (FFmpeg 'marker does not match f_code' errors), and a same-extension re-upload never even reopened the source."""
+    import cv2
+    import numpy as np
+    from pathlib import Path
+    from src.pipeline.runner import AnalyticsPipeline
+
+    def make_video(name, size):
+        path = tmp_path / name
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, size)
+        for _ in range(3):
+            writer.write(np.full((size[1], size[0], 3), 40, dtype=np.uint8))
+        writer.release()
+        return path.read_bytes()
+
+    first, second = make_video("a.mp4", (160, 120)), make_video("b.mp4", (80, 60))
+
+    monkeypatch.chdir(tmp_path)
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "re.db")
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    pipe = AnalyticsPipeline(cfg, tracker=StubTracker(), demographics=StubDemo())
+    client = TestClient(create_app(cfg=cfg, pipeline=pipe, start_pipeline=False))
+
+    one = client.post("/api/upload-video", files={"file": ("a.mp4", first, "video/mp4")}).json()["source"]
+    two = client.post("/api/upload-video", files={"file": ("b.mp4", second, "video/mp4")}).json()["source"]
+    assert two != one  # a new file, so the open capture of the first one is never rewritten
+    assert pipe.cfg.input.source == two
+    assert Path(two).read_bytes() == second
+    assert not Path(one).exists()  # superseded uploads are cleaned up, only one demo file stays
+    assert len(list(Path("data/uploads").iterdir())) == 1
+
+    bad = client.post("/api/upload-video", files={"file": ("junk.mp4", b"not a video at all", "video/mp4")})
+    assert bad.status_code == 422
+    assert Path(two).read_bytes() == second and pipe.cfg.input.source == two  # a failed upload leaves the playing one alone
+    assert len(list(Path("data/uploads").iterdir())) == 1
+    pipe.stop()
+
+
 def test_stop_source_releases_capture_and_sets_paused_status(tmp_path):
     import numpy as np
     from src.pipeline.runner import AnalyticsPipeline

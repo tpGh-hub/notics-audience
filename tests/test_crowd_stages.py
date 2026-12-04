@@ -25,10 +25,11 @@ def _crowd(n):
 def test_demographics_config_cap_default_and_bounds():
     import pytest
 
-    assert DemographicsConfig().max_infer_per_frame == 1
+    # 8 with the async worker: measured on supervisely-crowd, cap 1 left 6/36 people with a gender after 300 frames, cap 8 left 11-12/36
+    assert DemographicsConfig().max_infer_per_frame == 8
     with pytest.raises(ValueError):
         DemographicsConfig(max_infer_per_frame=0)
-    assert AppConfig().demographics.max_infer_per_frame == 1
+    assert AppConfig().demographics.max_infer_per_frame == 8
 
 
 def test_demographics_batch_is_capped_and_everyone_gets_served():
