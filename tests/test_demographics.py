@@ -271,3 +271,28 @@ def test_split_gender_vote_yields_unknown():
 def test_min_samples_gate_makes_estimate_unknown():
     est = _estimator_with([(30.0, "male")], min_samples_for_estimate=2)
     assert est.age_bucket == "unknown" and est.gender == "unknown"
+
+
+def test_skips_low_confidence_body_only_tracks_when_min_body_conf_set():
+    seen_ids = []
+
+    class RecordingBackend:
+        def predict_batch_conf(self, faces, bodies):
+            seen_ids.append(len(bodies))
+            return [(28.0, "female", 0.95)] * len(bodies)
+
+    est = DemographicEstimator(
+        infer_interval_frames=5,
+        min_crop_px=20,
+        min_body_conf=0.25,
+        backend=RecordingBackend(),
+    )
+    frame = np.zeros((200, 200, 3), dtype=np.uint8)
+    weak_body = TrackedPerson(1, (10, 10, 80, 160), 0.12, None, None)
+    weak_body_with_face = TrackedPerson(2, (90, 10, 160, 160), 0.12, (110, 20, 140, 50), 0.8)
+    strong_body = TrackedPerson(3, (10, 10, 80, 160), 0.85, None, None)
+
+    res = est.process(frame, [weak_body, weak_body_with_face, strong_body], frame_idx=0)
+    assert 1 not in res
+    assert 2 in res and 3 in res
+    assert seen_ids == [2]

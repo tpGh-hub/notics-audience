@@ -172,6 +172,7 @@ class AnalyticsPipeline:
                 max_age_dispersion_years=self.cfg.demographics.max_age_dispersion_years,
                 min_gender_vote_share=self.cfg.demographics.min_gender_vote_share,
                 min_samples_for_estimate=self.cfg.demographics.min_samples_for_estimate,
+                min_body_conf=self.cfg.demographics.min_body_conf,
             )
         return self._demographics
 
@@ -261,6 +262,7 @@ class AnalyticsPipeline:
         now_ts = time.monotonic()
         now_iso = datetime.now(timezone.utc).isoformat()
         is_video_file, pos_sec, dur_sec, _ = meta
+        orig_frame = raw_frame
         max_side = self.cfg.input.max_side
         big = max(raw_frame.shape[:2])
         px_scale = 1.0
@@ -296,7 +298,16 @@ class AnalyticsPipeline:
             demographics = self._get_demographics()
             if hasattr(demographics, "px_scale"):
                 demographics.px_scale = px_scale
-            demo_est = demographics.process(demo_frame, tracks, self._frame_idx)
+            use_full_res = (
+                px_scale < 1.0
+                and isinstance(demographics, DemographicEstimator)
+                and (self.cfg.enhancement.apply_to == "detector_only" or work_frame is raw_frame)
+            )
+            demo_est = (
+                demographics.process(demo_frame, tracks, self._frame_idx, full_frame=orig_frame)
+                if use_full_res
+                else demographics.process(demo_frame, tracks, self._frame_idx)
+            )
         else:  # keep what we already know about people still in view; run no new inference on a bad frame
             present = {t.track_id for t in tracks}
             demo_est = {tid: est for tid, est in self._latest_demos.items() if tid in present}
@@ -317,7 +328,7 @@ class AnalyticsPipeline:
         ok, buf = cv2.imencode(".jpg", preview, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         jpeg_bytes = buf.tobytes() if ok else None
 
-        del raw_frame, enh, work_frame, preview
+        del orig_frame, raw_frame, enh, work_frame, preview
 
         elapsed = max(1e-4, time.perf_counter() - t_start)
         fps = round(1.0 / elapsed, 1)

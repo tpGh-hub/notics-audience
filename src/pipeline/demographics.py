@@ -86,6 +86,8 @@ class _IdVoteState:
     current_bucket: str | None = None
     last_infer_frame: int = -10_000
     had_face_sample: bool = False
+    had_confident_face: bool = False
+    best_face_px: int = 0
 
 
 class DemographicBackend(Protocol):
@@ -219,6 +221,7 @@ class _Job:
     bodies: list[np.ndarray] = field(default_factory=list)
     has_face: list[bool] = field(default_factory=list)
     weights: list[float] = field(default_factory=list)
+    face_px: list[int] = field(default_factory=list)
 
 
 class DemographicEstimator:
@@ -246,10 +249,12 @@ class DemographicEstimator:
         gender_min_confidence: float = 0.0,
         min_gender_samples: int = 1,
         gender_body_min_confidence: float = 0.0,
+        min_body_conf: float = 0.0,
     ) -> None:
         # Body-only crops can be confidently wrong (measured: 0.75 female on a man whose face gave 0.99 male), so they
         # may need a stricter confidence than face samples.
         self.gender_body_min_confidence = gender_body_min_confidence
+        self.min_body_conf = min_body_conf
         # A sample votes for gender only if its confidence is high enough; gender needs min_gender_samples such votes
         # (age still uses every sample). Defaults keep the old behaviour for direct users; the config sets stricter ones.
         self.gender_min_confidence = gender_min_confidence
@@ -301,20 +306,25 @@ class DemographicEstimator:
     def _votes_needed(self) -> int:
         return max(1, min(self.min_gender_samples, self.max_samples_per_id))  # never more than the track can hold
 
-    def _crop_box(self, frame: np.ndarray, box: Box, min_px: int) -> Box | None:
+    def _crop_box(
+        self, frame: np.ndarray, box: Box, min_px: int, px_scale: float | None = None
+    ) -> Box | None:
         """The in-frame box if it is big enough to crop, else None (no pixels copied)."""
         h, w = frame.shape[:2]
         clipped = clamp_box(box, width=w, height=h)
         if clipped is None:
             return None
         x1, y1, x2, y2 = clipped
-        min_px = max(1, round(min_px * self.px_scale))
+        scale = self.px_scale if px_scale is None else px_scale
+        min_px = max(1, round(min_px * scale))
         if (x2 - x1) < min_px or (y2 - y1) < min_px:
             return None
         return clipped
 
-    def _safe_crop(self, frame: np.ndarray, box: Box, min_px: int) -> np.ndarray | None:
-        clipped = self._crop_box(frame, box, min_px)
+    def _safe_crop(
+        self, frame: np.ndarray, box: Box, min_px: int, px_scale: float | None = None
+    ) -> np.ndarray | None:
+        clipped = self._crop_box(frame, box, min_px, px_scale=px_scale)
         if clipped is None:
             return None
         x1, y1, x2, y2 = clipped
@@ -326,9 +336,11 @@ class DemographicEstimator:
         person: TrackedPerson,
         face_crop: np.ndarray | None,
         body_crop: np.ndarray,
+        px_scale: float | None = None,
     ) -> float:
         h, w = frame_shape[:2]
-        m = max(1, round(self.edge_margin_px * self.px_scale))
+        scale = self.px_scale if px_scale is None else px_scale
+        m = max(1, round(self.edge_margin_px * scale))
         weight = 3.0 if face_crop is not None else 1.0
 
         bx1, by1, bx2, _ = person.body_box
@@ -348,14 +360,20 @@ class DemographicEstimator:
         # Laplacian variance peaks on tiny noisy crops, so scale faces by size: a 16 px face counts a third of a 48 px+ one.
         size_factor = 1.0
         if face_crop is not None:
-            size_factor = max(0.25, min(1.0, min(face_crop.shape[:2]) / (48.0 * self.px_scale)))
+            size_factor = max(0.25, min(1.0, min(face_crop.shape[:2]) / (48.0 * scale)))
         return round(weight * sharp_factor * size_factor, 4)
+
+    @staticmethod
+    def _scale_box(box: Box, sx: float, sy: float) -> Box:
+        return (round(box[0] * sx), round(box[1] * sy), round(box[2] * sx), round(box[3] * sy))
 
     def process(
         self,
         frame: np.ndarray,
         tracks: list[TrackedPerson],
         frame_idx: int,
+        *,
+        full_frame: np.ndarray | None = None,
     ) -> dict[int, DemographicEstimate]:
         """Return the current estimate per track. Inference runs inline, or on the worker when async_inference is on
         (then the estimates lag by one batch but this call never waits for the model)."""
@@ -363,7 +381,7 @@ class DemographicEstimator:
         with self._lock:
             idle = not (self.async_inference and self._busy)  # one job in flight: do not pile up stale crops
             if idle and time.monotonic() >= self._backoff_until:
-                job = self._schedule(frame, tracks, frame_idx)
+                job = self._schedule(frame, tracks, frame_idx, full_frame=full_frame)
             if job is not None and self.async_inference:
                 self._submit(job)
                 job = None
@@ -372,42 +390,85 @@ class DemographicEstimator:
         with self._lock:
             return self._assemble(tracks)
 
-    def _schedule(self, frame: np.ndarray, tracks: list[TrackedPerson], frame_idx: int) -> "_Job | None":
+    def _schedule(
+        self,
+        frame: np.ndarray,
+        tracks: list[TrackedPerson],
+        frame_idx: int,
+        full_frame: np.ndarray | None = None,
+    ) -> "_Job | None":
         job = _Job(epoch=self._epoch, frame_idx=frame_idx)
+        crop_src = full_frame if full_frame is not None else frame
+        crop_scale = 1.0 if full_frame is not None else self.px_scale
+        sx = (full_frame.shape[1] / max(1, frame.shape[1])) if full_frame is not None else 1.0
+        sy = (full_frame.shape[0] / max(1, frame.shape[0])) if full_frame is not None else 1.0
+        min_face_px = min(12, self.min_crop_px)
+        better_face_cooldown = max(2, self.infer_interval_frames // 3)
 
-        # Who is due this frame, most urgent first: no estimate yet, then a newly visible face, then the stalest refresh.
-        due: list[tuple[tuple[int, int], TrackedPerson, _IdVoteState, bool]] = []
+        # Who is due this frame, most urgent first: no estimate yet, then a newly visible/much clearer face, then stalest.
+        due: list[tuple[tuple[int, int], TrackedPerson, _IdVoteState, bool, int]] = []
         for person in tracks:
+            crop_person = (
+                TrackedPerson(
+                    person.track_id,
+                    self._scale_box(person.body_box, sx, sy),
+                    person.body_conf,
+                    self._scale_box(person.face_box, sx, sy) if person.face_box is not None else None,
+                    person.face_conf,
+                )
+                if full_frame is not None
+                else person
+            )
             st = self._states.setdefault(person.track_id, _IdVoteState())
-            has_face = person.face_box is not None
+            croppable_face = (
+                self._crop_box(crop_src, crop_person.face_box, min_face_px, px_scale=crop_scale)
+                if crop_person.face_box is not None
+                else None
+            )
+            # Low-confidence ByteTrack Stage 2 body-only boxes are often heavily occluded silhouettes; skip MiVOLO on them.
+            if croppable_face is None and person.body_conf < self.min_body_conf:
+                continue
+
+            face_min_native = (
+                round(min(croppable_face[2] - croppable_face[0], croppable_face[3] - croppable_face[1]) / max(1e-6, crop_scale))
+                if croppable_face is not None
+                else 0
+            )
             due_initial = len(st.samples) == 0
             due_interval = (frame_idx - st.last_infer_frame) >= self.infer_interval_frames
             # Only a face we can actually crop jumps the queue: an uncroppable (tiny/clipped) one would stay "new" forever.
-            due_new_face = (
-                has_face
-                and not st.had_face_sample
-                and self._crop_box(frame, person.face_box, min(12, self.min_crop_px)) is not None
+            due_new_face = croppable_face is not None and not st.had_face_sample
+            # If the first face was tiny/blurry and failed gender confidence, reprioritize once a clearly larger face appears.
+            due_better_face = (
+                croppable_face is not None
+                and st.had_face_sample
+                and not st.had_confident_face
+                and (frame_idx - st.last_infer_frame) >= better_face_cooldown
+                and face_min_native >= max(24, round(st.best_face_px * 1.5))
             )
-            if not (due_initial or due_interval or due_new_face):
+            due_face_jump = due_new_face or due_better_face
+            if not (due_initial or due_interval or due_face_jump):
                 continue
-            rank = 0 if due_initial else (1 if due_new_face else 2)
-            due.append(((rank, st.last_infer_frame), person, st, due_new_face))
+            rank = 0 if due_initial else (1 if due_face_jump else 2)
+            due.append(((rank, st.last_infer_frame), crop_person, st, due_face_jump, face_min_native))
         due.sort(key=lambda d: d[0])
 
-        for _, person, st, due_new_face in due:
+        for _, crop_person, st, due_face_jump, face_min_native in due:
             if len(job.ids) >= self.max_infer_per_frame:
                 break  # the rest stay due and are served on the next frames/batches
 
-            body_crop = self._safe_crop(frame, person.body_box, self.min_crop_px)
+            body_crop = self._safe_crop(crop_src, crop_person.body_box, self.min_crop_px, px_scale=crop_scale)
             if body_crop is None:
                 continue
             face_crop = (
-                self._safe_crop(frame, person.face_box, min(12, self.min_crop_px))
-                if person.face_box is not None
+                self._safe_crop(crop_src, crop_person.face_box, min_face_px, px_scale=crop_scale)
+                if crop_person.face_box is not None
                 else None
             )
 
-            sample_w = self._compute_sample_weight(frame.shape[:2], person, face_crop, body_crop)
+            sample_w = self._compute_sample_weight(
+                crop_src.shape[:2], crop_person, face_crop, body_crop, px_scale=crop_scale
+            )
             if len(st.samples) >= self.max_samples_per_id:
                 min_kept_w = min(s[2] for s in st.samples)
                 # Still short of confident gender votes: keep trying (bounded) even with an unremarkable sample.
@@ -415,16 +476,17 @@ class DemographicEstimator:
                     sum(self._is_vote(s) for s in st.samples) < self._votes_needed()
                     and st.recovery_tries < self.max_samples_per_id
                 )
-                if not due_new_face and not short and sample_w <= min_kept_w * 1.15:
+                if not due_face_jump and not short and sample_w <= min_kept_w * 1.15:
                     st.last_infer_frame = frame_idx
                     continue
                 if short:
                     st.recovery_tries += 1
 
-            job.ids.append(person.track_id)
+            job.ids.append(crop_person.track_id)
             job.bodies.append(body_crop)
             job.faces.append(face_crop)
             job.has_face.append(face_crop is not None)
+            job.face_px.append(face_min_native)
             job.weights.append(sample_w)
         return job if job.ids else None
 
@@ -451,13 +513,15 @@ class DemographicEstimator:
             self._fail_streak = 0
             if job.epoch != self._epoch:
                 return  # reset() ran meanwhile: these ids now belong to a different video/scene
-            for tid, has_face, sample_w, (age_val, gender_val, gender_conf) in zip(
-                job.ids, job.has_face, job.weights, preds
+            face_px_list = job.face_px or [0] * len(job.ids)
+            for tid, has_face, fpx, sample_w, (age_val, gender_val, gender_conf) in zip(
+                job.ids, job.has_face, face_px_list, job.weights, preds
             ):
                 st = self._states.get(tid)
                 if st is None:
                     continue  # purged while the model was running: do not bring the track back
-                st.samples.append((float(age_val), gender_val, sample_w, float(gender_conf), has_face))
+                sample = (float(age_val), gender_val, sample_w, float(gender_conf), has_face)
+                st.samples.append(sample)
                 if len(st.samples) > self.max_samples_per_id:
                     # Voters first, then weight: a heavy non-voting sample must not push out a confident vote.
                     st.samples.sort(key=lambda sm: (self._is_vote(sm), sm[2]), reverse=True)
@@ -465,6 +529,9 @@ class DemographicEstimator:
                 st.last_infer_frame = job.frame_idx
                 if has_face:
                     st.had_face_sample = True
+                    st.best_face_px = max(st.best_face_px, fpx)
+                    if self._is_vote(sample):
+                        st.had_confident_face = True
 
     def _submit(self, job: "_Job") -> None:
         self._busy = True

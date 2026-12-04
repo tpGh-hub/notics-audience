@@ -47,6 +47,7 @@ demographics:
   gender_min_confidence: 0.6  # a sample votes for gender only if 2*p-1 >= this (age uses every sample)
   min_gender_samples: 2  # confident gender votes needed before gender is shown, else "unknown"
   gender_body_min_confidence: 0.9  # stricter bar for body-only samples (no face crop)
+  min_body_conf: 0.25  # skip noisy low-conf body-only boxes when no face is visible
 
 engagement:
   roi_norm: [0.0, 0.0, 1.0, 1.0]

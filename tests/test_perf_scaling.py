@@ -144,3 +144,42 @@ def test_pipeline_pushes_downscale_factor_to_pixel_threshold_stages(tmp_path):
     ).copy()
     assert run(big) == (pytest.approx(2 / 3), pytest.approx(2 / 3))
     assert run(big[:240, :320].copy()) == (1.0, 1.0)
+
+
+def test_demographics_crops_come_from_full_resolution_frame_when_downscaled(tmp_path):
+    from src.pipeline.demographics import DemographicEstimator
+    from src.pipeline.detector_tracker import TrackedPerson
+
+    seen_shapes = []
+
+    class CaptureBackend:
+        def predict_batch_conf(self, faces, bodies):
+            seen_shapes.append((faces[0].shape[:2], bodies[0].shape[:2]))
+            return [(28.0, "female", 0.95)]
+
+    class OnePersonTracker:
+        def update(self, frame):
+            # Tracked on the 1280x720 downscaled frame: 10x10 face (=15x15 in 1080p!) and 60x120 body (=90x180 in 1080p)
+            return [TrackedPerson(1, (100, 100, 160, 220), 0.9, (120, 110, 130, 120), 0.9)]
+
+    # Clean bright 1080p scene (dark shadows keep haze_score low -> enhancer passthrough)
+    big = np.broadcast_to(
+        (np.linspace(20, 200, 1920)[None, :, None] + np.linspace(0, 20, 1080)[:, None, None]).astype(np.uint8),
+        (1080, 1920, 3),
+    ).copy()
+
+    for apply_to, frame_in in (("both", big), ("detector_only", np.full((1080, 1920, 3), 25, dtype=np.uint8))):
+        seen_shapes.clear()
+        cfg = AppConfig()
+        cfg.storage.db_path = str(tmp_path / f"fullcrop_{apply_to}.db")
+        cfg.demographics.async_inference = False
+        cfg.enhancement.apply_to = apply_to
+        demo = DemographicEstimator(min_crop_px=24, backend=CaptureBackend())
+        pipe = AnalyticsPipeline(
+            cfg, tracker=OnePersonTracker(), demographics=demo, source_factory=lambda s, d, fr=frame_in: _Src(fr)
+        )
+        pipe.step_once()
+        pipe.stop()
+
+        assert len(seen_shapes) == 1
+        assert seen_shapes[0] == ((15, 15), (180, 90))

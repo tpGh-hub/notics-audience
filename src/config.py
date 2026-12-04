@@ -82,6 +82,8 @@ class DemographicsConfig(BaseModel):
     min_gender_samples: int = Field(default=2, ge=1, le=20)
     # Stricter bar for body-only samples (no face crop): a body can look confidently like the wrong gender.
     gender_body_min_confidence: float = Field(default=0.9, ge=0.0, le=1.0)
+    # Skip body-only demographic inference when ByteTrack only recovered a very weak/occluded box (no face).
+    min_body_conf: float = Field(default=0.25, ge=0.0, le=1.0)
 
     @field_validator("age_bounds")
     @classmethod

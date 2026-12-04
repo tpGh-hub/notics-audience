@@ -166,3 +166,38 @@ def test_body_confidence_config_default_and_wiring(tmp_path):
     assert est.gender_body_min_confidence == 0.8
     est.close()
     pipe.stop()
+
+
+def test_larger_clear_face_reprioritizes_track_after_weak_face_without_spam():
+    calls = []
+
+    class SeqBackend:
+        def predict_batch_conf(self, faces, bodies):
+            calls.append(faces[0].shape[:2])
+            if len(calls) == 1:
+                return [(25.0, "male", 0.1)]  # blurry small face: non-voting
+            return [(25.0, "female", 0.95)]
+
+    est = DemographicEstimator(
+        infer_interval_frames=15,
+        max_samples_per_id=5,
+        min_crop_px=20,
+        gender_min_confidence=0.6,
+        min_gender_samples=1,
+        backend=SeqBackend(),
+    )
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    small_face = TrackedPerson(1, (20, 20, 120, 220), 0.9, (50, 30, 64, 44), 0.9)  # 14x14
+    large_face = TrackedPerson(1, (20, 20, 120, 220), 0.9, (50, 30, 86, 66), 0.9)  # 36x36
+
+    est.process(frame, [small_face], frame_idx=0)
+    # Same small face on subsequent frames must NOT spam MiVOLO
+    est.process(frame, [small_face], frame_idx=2)
+    est.process(frame, [small_face], frame_idx=6)
+    assert len(calls) == 1
+
+    # Person turns to show a significantly larger face before infer_interval_frames=15
+    res = est.process(frame, [large_face], frame_idx=7)
+    assert len(calls) == 2
+    assert calls[1] == (36, 36)
+    assert res[1].gender == "female"
