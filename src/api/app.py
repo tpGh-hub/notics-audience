@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
-import shutil
 import uuid
 
 from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
@@ -23,6 +22,7 @@ def create_app(
     cfg: AppConfig | None = None,
     pipeline: AnalyticsPipeline | None = None,
     start_pipeline: bool = True,
+    max_upload_bytes: int = 500 * 1024 * 1024,
 ) -> FastAPI:
     app_cfg = cfg or AppConfig()
     db = AnalyticsDB(app_cfg.storage.db_path)
@@ -124,14 +124,30 @@ def create_app(
         # A fresh name each time: rewriting the file the running capture has open corrupts its frames, and an unchanged
         # path would not even make update_config reopen the source.
         dest_path = upload_dir / f"active_demo_{uuid.uuid4().hex[:8]}{ext}"
+        total_bytes = 0
         try:
             with dest_path.open("wb") as out_f:
-                shutil.copyfileobj(file.file, out_f)
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_upload_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Uploaded video exceeds max allowed size ({max_upload_bytes} bytes)",
+                        )
+                    await asyncio.to_thread(out_f.write, chunk)
+        except Exception:
+            dest_path.unlink(missing_ok=True)
+            raise
         finally:
             await file.close()
 
         try:
-            cfg_view = pipe.update_config(RuntimeConfigPatch(source=str(dest_path)))
+            cfg_view = await asyncio.to_thread(
+                pipe.update_config, RuntimeConfigPatch(source=str(dest_path))
+            )
         except FrameSourceError as exc:
             dest_path.unlink(missing_ok=True)
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -162,14 +178,16 @@ def create_app(
     @app.get("/api/stream.mjpeg")
     async def stream_mjpeg():
         async def frame_generator():
+            last_seq = -1
             while True:
                 snap = pipe.get_snapshot()
-                if snap.jpeg_bytes is not None:
+                if snap.jpeg_bytes is not None and snap.frame_seq != last_seq:
+                    last_seq = snap.frame_seq
                     yield (
                         b"--frame\r\n"
                         b"Content-Type: image/jpeg\r\n\r\n" + snap.jpeg_bytes + b"\r\n"
                     )
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.03)
 
         return StreamingResponse(
             frame_generator(),

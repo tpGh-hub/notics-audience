@@ -83,3 +83,25 @@ def test_luminance_is_not_biased_low_by_channel_noise():
     full = float(np.median(f.max(axis=2)))
     assert abs(compute_luminance(f, (0.0, 0.0, 1.0, 1.0), "median") - full) < 2.0
     assert abs(compute_luminance(f, (0.0, 0.0, 1.0, 1.0), "mean") - float(f.max(axis=2).mean())) < 2.0
+
+
+def test_luminance_not_computed_twice_on_raw_frame(tmp_path, monkeypatch):
+    import src.pipeline.enhancement as enh_mod
+    import src.pipeline.quality as qual_mod
+
+    calls = []
+    real = enh_mod.compute_luminance
+
+    def tracked(frame, roi_norm=(0.0, 0.0, 1.0, 1.0), stat="mean"):
+        calls.append(1)
+        return real(frame, roi_norm, stat)
+
+    monkeypatch.setattr(enh_mod, "compute_luminance", tracked)
+    monkeypatch.setattr(qual_mod, "compute_luminance", tracked)
+
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "lum_once.db")
+    pipe = AnalyticsPipeline(cfg, tracker=_Tracker(), demographics=_Demo(), source_factory=lambda s, d: _Src(_scene()))
+    pipe.step_once()
+    pipe.stop()
+    assert len(calls) == 1

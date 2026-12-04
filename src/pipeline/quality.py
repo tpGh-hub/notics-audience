@@ -8,6 +8,8 @@ from typing import Literal
 import cv2
 import numpy as np
 
+from src.pipeline.enhancement import compute_luminance
+
 _MAX_SIDE = 320
 _Health = Literal["ok", "degraded", "unreliable"]
 
@@ -46,7 +48,7 @@ def assess_frame(
     roi = small[y1:y2, x1:x2]
 
     v = roi.max(axis=2)
-    luminance = float(np.median(v))
+    luminance = compute_luminance(frame, roi_norm, "median")
     clipped_ratio = float((v > 250).mean())
     gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     noise_sigma = float(2.5 * np.median(np.abs(gray.astype(np.int16) - cv2.medianBlur(gray, 3).astype(np.int16))))

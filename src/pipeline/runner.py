@@ -47,6 +47,7 @@ def _ad_to_schema(ad: AdItem) -> AdItemSchema:
 class PipelineSnapshot:
     jpeg_bytes: bytes | None
     telemetry: TelemetryPayload
+    frame_seq: int = 0
 
 
 class AnalyticsPipeline:
@@ -113,8 +114,10 @@ class AnalyticsPipeline:
 
         self._lock = threading.Lock()
         self._source_lock = threading.Lock()
+        self._init_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        self._warmup_thread: threading.Thread | None = None
         self._paused = False
         self._playback_paused = False
         self._playback_speed = 1.0
@@ -124,6 +127,7 @@ class AnalyticsPipeline:
         self._low_light_samples: list[int] = []
         self._ad_history: deque[AdSwitchEventSchema] = deque(maxlen=20)
         self._latest_jpeg: bytes | None = None
+        self._jpeg_seq = 0
 
         initial_ad = self.ad_engine.default_ad
         self._latest_telemetry = TelemetryPayload(
@@ -137,44 +141,46 @@ class AnalyticsPipeline:
         self._latest_ad_id: str = initial_ad.ad_id
 
     def _get_tracker(self):
-        if self._tracker is None:
-            self._tracker = PersonFaceTracker(
-                weights=self.cfg.detector.weights,
-                fallback_weights=self.cfg.detector.fallback_weights,
-                device=self.cfg.detector.device,
-                conf_thresh=self.cfg.detector.conf_thresh,
-                tracker_cfg=self.cfg.detector.tracker_cfg,
-                track_buffer=self.cfg.detector.track_buffer,
-                ioa_threshold=self.cfg.detector.ioa_threshold,
-                track_high_thresh=self.cfg.detector.track_high_thresh,
-                track_low_thresh=self.cfg.detector.track_low_thresh,
-                new_track_thresh=self.cfg.detector.new_track_thresh,
-                match_thresh=self.cfg.detector.match_thresh,
-                imgsz=self.cfg.detector.imgsz,
-            )
-        return self._tracker
+        with self._init_lock:
+            if self._tracker is None:
+                self._tracker = PersonFaceTracker(
+                    weights=self.cfg.detector.weights,
+                    fallback_weights=self.cfg.detector.fallback_weights,
+                    device=self.cfg.detector.device,
+                    conf_thresh=self.cfg.detector.conf_thresh,
+                    tracker_cfg=self.cfg.detector.tracker_cfg,
+                    track_buffer=self.cfg.detector.track_buffer,
+                    ioa_threshold=self.cfg.detector.ioa_threshold,
+                    track_high_thresh=self.cfg.detector.track_high_thresh,
+                    track_low_thresh=self.cfg.detector.track_low_thresh,
+                    new_track_thresh=self.cfg.detector.new_track_thresh,
+                    match_thresh=self.cfg.detector.match_thresh,
+                    imgsz=self.cfg.detector.imgsz,
+                )
+            return self._tracker
 
     def _get_demographics(self):
-        if self._demographics is None:
-            self._demographics = DemographicEstimator(
-                model_id=self.cfg.demographics.model_id,
-                device=self.cfg.demographics.device,
-                infer_interval_frames=self.cfg.demographics.infer_interval_frames,
-                max_samples_per_id=self.cfg.demographics.max_samples_per_id,
-                min_crop_px=self.cfg.demographics.min_crop_px,
-                max_infer_per_frame=self.cfg.demographics.max_infer_per_frame,
-                async_inference=self.cfg.demographics.async_inference,
-                gender_min_confidence=self.cfg.demographics.gender_min_confidence,
-                min_gender_samples=self.cfg.demographics.min_gender_samples,
-                gender_body_min_confidence=self.cfg.demographics.gender_body_min_confidence,
-                age_bounds=self.cfg.demographics.age_bounds,
-                bucket_hysteresis_years=self.cfg.demographics.bucket_hysteresis_years,
-                max_age_dispersion_years=self.cfg.demographics.max_age_dispersion_years,
-                min_gender_vote_share=self.cfg.demographics.min_gender_vote_share,
-                min_samples_for_estimate=self.cfg.demographics.min_samples_for_estimate,
-                min_body_conf=self.cfg.demographics.min_body_conf,
-            )
-        return self._demographics
+        with self._init_lock:
+            if self._demographics is None:
+                self._demographics = DemographicEstimator(
+                    model_id=self.cfg.demographics.model_id,
+                    device=self.cfg.demographics.device,
+                    infer_interval_frames=self.cfg.demographics.infer_interval_frames,
+                    max_samples_per_id=self.cfg.demographics.max_samples_per_id,
+                    min_crop_px=self.cfg.demographics.min_crop_px,
+                    max_infer_per_frame=self.cfg.demographics.max_infer_per_frame,
+                    async_inference=self.cfg.demographics.async_inference,
+                    gender_min_confidence=self.cfg.demographics.gender_min_confidence,
+                    min_gender_samples=self.cfg.demographics.min_gender_samples,
+                    gender_body_min_confidence=self.cfg.demographics.gender_body_min_confidence,
+                    age_bounds=self.cfg.demographics.age_bounds,
+                    bucket_hysteresis_years=self.cfg.demographics.bucket_hysteresis_years,
+                    max_age_dispersion_years=self.cfg.demographics.max_age_dispersion_years,
+                    min_gender_vote_share=self.cfg.demographics.min_gender_vote_share,
+                    min_samples_for_estimate=self.cfg.demographics.min_samples_for_estimate,
+                    min_body_conf=self.cfg.demographics.min_body_conf,
+                )
+            return self._demographics
 
     def _release_source_locked(self) -> None:
         if self._source is not None:
@@ -347,6 +353,8 @@ class AnalyticsPipeline:
                     )
                 )
             self._latest_jpeg = jpeg_bytes
+            if jpeg_bytes is not None:
+                self._jpeg_seq += 1
             self._latest_summary = summary
             self._latest_demos = demo_est
             self._latest_ad_id = decision.ad.ad_id
@@ -467,7 +475,11 @@ class AnalyticsPipeline:
 
     def get_snapshot(self) -> PipelineSnapshot:
         with self._lock:
-            return PipelineSnapshot(jpeg_bytes=self._latest_jpeg, telemetry=self._latest_telemetry)
+            return PipelineSnapshot(
+                jpeg_bytes=self._latest_jpeg,
+                telemetry=self._latest_telemetry,
+                frame_seq=self._jpeg_seq,
+            )
 
     def get_runtime_config(self) -> RuntimeConfigView:
         with self._lock:
@@ -522,6 +534,8 @@ class AnalyticsPipeline:
             self._paused = True
             self._playback_paused = False
             self._latest_jpeg = paused_jpeg
+            if paused_jpeg is not None:
+                self._jpeg_seq += 1
             self._latest_telemetry = self._latest_telemetry.model_copy(
                 update={
                     "timestamp_iso": datetime.now(timezone.utc).isoformat(),
@@ -689,10 +703,31 @@ class AnalyticsPipeline:
             with self._source_lock:
                 self._release_source_locked()
 
+    def _warmup_models(self) -> None:
+        if self._stop_event.is_set():
+            return
+        try:
+            self._get_tracker()
+        except Exception:
+            pass
+        if self._stop_event.is_set():
+            return
+        try:
+            demo = self._get_demographics()
+            if hasattr(demo, "warmup"):
+                demo.warmup()
+        except Exception:
+            pass
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop_event.clear()
+        if self._warmup_thread is None or not self._warmup_thread.is_alive():
+            self._warmup_thread = threading.Thread(
+                target=self._warmup_models, name="model-warmup", daemon=True
+            )
+            self._warmup_thread.start()
         self._thread = threading.Thread(target=self._run_loop, name="analytics-pipeline", daemon=True)
         self._thread.start()
 

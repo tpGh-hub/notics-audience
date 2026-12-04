@@ -415,3 +415,161 @@ def test_pipeline_resets_tracker_on_source_switch_seek_and_loop(tmp_path):
     assert tracker.resets == 4
     assert demo.resets == 4
     pipe.stop()
+
+
+def test_stream_mjpeg_skips_duplicate_frames_and_advances_frame_seq(tmp_path):
+    import asyncio
+    import numpy as np
+    from src.pipeline.runner import AnalyticsPipeline
+
+    class FakeSource:
+        def __init__(self, s, d):
+            self.demo_darken_factor = d
+
+        def read(self):
+            return np.full((120, 160, 3), 100, dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "mjpeg_seq.db")
+    pipe = AnalyticsPipeline(
+        cfg,
+        source_factory=lambda s, d: FakeSource(s, d),
+        tracker=StubTracker(),
+        demographics=StubDemo(),
+    )
+    assert pipe.get_snapshot().frame_seq == 0
+
+    pipe.step_once()
+    s1 = pipe.get_snapshot()
+    assert s1.frame_seq == 1
+
+    pipe.step_once()
+    s2 = pipe.get_snapshot()
+    assert s2.frame_seq == 2
+
+    # Pause source produces one paused-frame snapshot and stops advancing while paused
+    pipe.pause_source()
+    s_pause = pipe.get_snapshot()
+    assert s_pause.frame_seq == 3
+    pipe.step_once()
+    assert pipe.get_snapshot().frame_seq == 3
+
+    # Streaming endpoint must not yield duplicates when frame_seq stays unchanged
+    app = create_app(cfg=cfg, pipeline=pipe, start_pipeline=False)
+    route = next(r for r in app.routes if getattr(r, "path", None) == "/api/stream.mjpeg")
+
+    async def read_two_chunks():
+        resp = await route.endpoint()
+        gen = resp.body_iterator
+        first = await asyncio.wait_for(gen.__anext__(), timeout=1.0)
+        # Second poll with unchanged frame_seq should wait rather than yielding a duplicate immediately
+        timed_out = False
+        try:
+            await asyncio.wait_for(gen.__anext__(), timeout=0.08)
+        except asyncio.TimeoutError:
+            timed_out = True
+        pipe.step_once()
+        await gen.aclose()
+        return first, timed_out
+
+    first_chunk, skipped_dup = asyncio.run(read_two_chunks())
+    assert b"Content-Type: image/jpeg" in first_chunk
+    assert skipped_dup is True
+    pipe.stop()
+
+
+def test_upload_video_rejects_oversized_file_and_keeps_active_source(tmp_path, monkeypatch):
+    import cv2
+    import numpy as np
+    from pathlib import Path
+    from src.pipeline.runner import AnalyticsPipeline
+
+    v = tmp_path / "ok.mp4"
+    w = cv2.VideoWriter(str(v), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
+    for _ in range(3):
+        w.write(np.full((120, 160, 3), 40, dtype=np.uint8))
+    w.release()
+    small_bytes = v.read_bytes()
+
+    monkeypatch.chdir(tmp_path)
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "size_limit.db")
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    pipe = AnalyticsPipeline(cfg, tracker=StubTracker(), demographics=StubDemo())
+    client = TestClient(create_app(cfg=cfg, pipeline=pipe, start_pipeline=False, max_upload_bytes=len(small_bytes) + 10))
+
+    ok = client.post("/api/upload-video", files={"file": ("ok.mp4", small_bytes, "video/mp4")})
+    assert ok.status_code == 200
+    active_path = Path(ok.json()["source"])
+
+    too_big = client.post("/api/upload-video", files={"file": ("big.mp4", b"0" * (len(small_bytes) + 100), "video/mp4")})
+    assert too_big.status_code == 413
+    assert pipe.cfg.input.source == str(active_path)
+    assert len(list(Path("data/uploads").iterdir())) == 1
+    pipe.stop()
+
+
+def test_pipeline_start_warms_up_demographics_in_background(tmp_path):
+    import threading
+    import numpy as np
+    from src.pipeline.runner import AnalyticsPipeline
+
+    warmed = threading.Event()
+
+    class FakeSrc:
+        def read(self):
+            return np.full((120, 160, 3), 100, dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class WarmDemo:
+        def warmup(self):
+            warmed.set()
+
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "warmup.db")
+    pipe = AnalyticsPipeline(
+        cfg,
+        source_factory=lambda s, d: FakeSrc(),
+        tracker=StubTracker(),
+        demographics=WarmDemo(),
+    )
+    pipe.start()
+    assert warmed.wait(timeout=2.0) is True
+    pipe.stop()

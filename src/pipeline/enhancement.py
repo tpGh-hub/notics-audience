@@ -181,7 +181,11 @@ class AdaptiveEnhancer:
         return self._dark
 
     def enhance(self, frame: np.ndarray, quality: "FrameQuality | None" = None) -> EnhancementResult:
-        lum = compute_luminance(frame, self.roi_norm, self.luminance_stat)
+        lum = (
+            quality.luminance
+            if quality is not None and self.luminance_stat == "median"
+            else compute_luminance(frame, self.roi_norm, self.luminance_stat)
+        )
         is_dark = self._is_dark(lum)
         if self.mode == "off":
             return EnhancementResult(frame=frame, luminance=lum, is_low_light=is_dark, mode_used="passthrough")

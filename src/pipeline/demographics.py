@@ -263,6 +263,7 @@ class DemographicEstimator:
         self.async_inference = async_inference
         # One lock guards _states/_epoch/_busy: scheduling, the worker applying results, estimates, purge and reset.
         self._lock = threading.RLock()
+        self._backend_lock = threading.Lock()
         self._epoch = 0  # bumped by reset(): results of jobs started before it are dropped (track ids get reused)
         self._busy = False  # a job is queued or running (async mode keeps at most one in flight)
         self._idle = threading.Event()
@@ -291,9 +292,19 @@ class DemographicEstimator:
         self._states: dict[int, _IdVoteState] = {}
 
     def _get_backend(self) -> DemographicBackend:
-        if self._backend is None:
-            self._backend = MiVOLOBackend(model_id=self.model_id, device=self.device)
-        return self._backend
+        with self._backend_lock:
+            if self._backend is None:
+                self._backend = MiVOLOBackend(model_id=self.model_id, device=self.device)
+            return self._backend
+
+    def warmup(self) -> None:
+        """Pre-load the demographic backend so the first live batch does not stall."""
+        try:
+            self._get_backend()
+        except Exception as exc:
+            with self._lock:
+                self.last_error = f"{type(exc).__name__}: {exc}"
+            logger.warning("Demographic model warmup failed (will retry lazily): %s", exc)
 
     def _is_vote(self, sample: tuple[float, str, float, float, bool]) -> bool:
         """Does this sample count as a gender vote (a real label with enough confidence for its input type)?"""
