@@ -55,7 +55,13 @@ def create_app(
     def index():
         index_file = Path("web/index.html")
         if index_file.exists():
-            return HTMLResponse(index_file.read_text(encoding="utf-8"))
+            html = index_file.read_text(encoding="utf-8")
+            for asset in ("styles.css", "i18n.js", "app.js"):
+                asset_path = Path("web") / asset
+                if asset_path.exists():
+                    ver = int(asset_path.stat().st_mtime)
+                    html = html.replace(f"/static/{asset}", f"/static/{asset}?v={ver}")
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
         return HTMLResponse("<h1>Smart Billboard &amp; Operator Dashboard</h1>")
 
     @app.get("/api/health")
@@ -197,11 +203,24 @@ def create_app(
     @app.websocket("/ws/telemetry")
     async def ws_telemetry(websocket: WebSocket):
         await websocket.accept()
+        loop = asyncio.get_running_loop()
+        last_seq = -1
+        last_status = None
+        last_sent = 0.0
         try:
             while True:
                 snap = pipe.get_snapshot()
-                await websocket.send_json(snap.telemetry.model_dump())
-                await asyncio.sleep(0.25)
+                now = loop.time()
+                if (
+                    snap.frame_seq != last_seq
+                    or snap.telemetry.status != last_status
+                    or (now - last_sent) >= 0.25
+                ):
+                    last_seq = snap.frame_seq
+                    last_status = snap.telemetry.status
+                    last_sent = now
+                    await websocket.send_json(snap.telemetry.model_dump())
+                await asyncio.sleep(0.025)
         except WebSocketDisconnect:
             return
 

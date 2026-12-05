@@ -12,6 +12,9 @@ tabBtns.forEach((btn) => {
     Object.entries(views).forEach(([k, el]) => {
       el.classList.toggle("active", k === target);
     });
+    if (target === "dashboard" && typeof drawFrameline === "function") {
+      drawFrameline(lastFramelineData);
+    }
   });
 });
 
@@ -246,7 +249,27 @@ function updateTelemetry(t) {
     }
   }
 
-  document.getElementById("pipeline-status").textContent = `status: ${t.status} · ${t.fps} FPS`;
+  const avgFps = Number(t.avg_fps ?? 0);
+  const lowFps = Number(t.low_1_pct_fps ?? 0);
+  const frameMs = Number(t.frame_time_ms ?? 0);
+  document.getElementById("pipeline-status").textContent =
+    `status: ${t.status} · ${t.fps} FPS (avg ${avgFps.toFixed(1)} · 1% low ${lowFps.toFixed(1)})`;
+
+  document.getElementById("perf-cur-fps").textContent = `${Number(t.fps ?? 0).toFixed(1)}`;
+  document.getElementById("perf-avg-fps").textContent = `${avgFps.toFixed(1)}`;
+  document.getElementById("perf-low-fps").textContent = `${lowFps.toFixed(1)}`;
+  document.getElementById("perf-frame-ms").textContent = `${frameMs.toFixed(1)} ms`;
+  document.getElementById("hud-fps").textContent = `${Number(t.fps ?? 0).toFixed(1)}`;
+  document.getElementById("hud-avg-fps").textContent = `${avgFps.toFixed(1)}`;
+  document.getElementById("hud-low-fps").textContent = `${lowFps.toFixed(1)}`;
+  document.getElementById("hud-ms").textContent = `${frameMs.toFixed(1)} ms`;
+  const lowChip = document.getElementById("perf-low-chip");
+  lowChip.classList.remove("good", "warn", "bad");
+  if (avgFps > 0) {
+    const ratio = lowFps / avgFps;
+    lowChip.classList.add(ratio >= 0.7 ? "good" : ratio >= 0.45 ? "warn" : "bad");
+  }
+  drawFrameline(t.frame_times_ms || []);
   document.getElementById("kpi-active").textContent = t.active_count;
   document.getElementById("kpi-unique").textContent = t.unique_visitors_total;
   document.getElementById("kpi-dwell").textContent = `${t.avg_dwell_sec.toFixed(1)}s`;
@@ -325,6 +348,114 @@ function connectWS() {
   };
 }
 
+let lastFramelineData = [];
+
+function drawFrameline(timesMs) {
+  lastFramelineData = Array.isArray(timesMs) ? timesMs : [];
+  const canvas = document.getElementById("frameline-canvas");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const cssW = Math.max(180, canvas.clientWidth || 420);
+  const cssH = 76;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const minEl = document.getElementById("frameline-min");
+  const maxEl = document.getElementById("frameline-max");
+  if (!lastFramelineData.length) {
+    if (minEl) minEl.textContent = "min -- ms";
+    if (maxEl) maxEl.textContent = "max -- ms";
+    return;
+  }
+
+  const minMs = Math.min(...lastFramelineData);
+  const maxMs = Math.max(...lastFramelineData);
+  const avgMs = lastFramelineData.reduce((a, b) => a + b, 0) / lastFramelineData.length;
+  if (minEl) minEl.textContent = `min ${minMs.toFixed(1)} ms`;
+  if (maxEl) maxEl.textContent = `max ${maxMs.toFixed(1)} ms`;
+
+  const padY = 6;
+  const yCeiling = Math.max(40, maxMs * 1.15);
+  const yFor = (ms) => cssH - padY - (Math.min(ms, yCeiling) / yCeiling) * (cssH - padY * 2);
+
+  // Reference target lines: 33.3 ms (30 FPS) & 66.7 ms (15 FPS)
+  ctx.save();
+  ctx.setLineDash([3, 3]);
+  ctx.lineWidth = 1;
+  ctx.font = "10px Segoe UI, sans-serif";
+  for (const [refMs, label] of [[33.3, "30fps"], [66.7, "15fps"]]) {
+    if (refMs <= yCeiling * 0.92) {
+      const ry = yFor(refMs);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.22)";
+      ctx.beginPath();
+      ctx.moveTo(0, ry);
+      ctx.lineTo(cssW, ry);
+      ctx.stroke();
+      ctx.fillStyle = "rgba(148, 163, 184, 0.65)";
+      ctx.fillText(label, 4, Math.max(10, ry - 2));
+    }
+  }
+  ctx.restore();
+
+  const n = lastFramelineData.length;
+  const stepX = n > 1 ? cssW / (n - 1) : cssW;
+
+  // Gradient fill under the frametime curve
+  const grad = ctx.createLinearGradient(0, 0, 0, cssH);
+  grad.addColorStop(0, "rgba(56, 189, 248, 0.28)");
+  grad.addColorStop(1, "rgba(56, 189, 248, 0.02)");
+
+  ctx.beginPath();
+  lastFramelineData.forEach((ms, idx) => {
+    const x = idx * stepX;
+    const y = yFor(ms);
+    if (idx === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.strokeStyle = "#38bdf8";
+  ctx.lineWidth = 1.75;
+  ctx.stroke();
+
+  ctx.lineTo((n - 1) * stepX, cssH);
+  ctx.lineTo(0, cssH);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Highlight frame-time stutter spikes (> 1.5x rolling mean)
+  ctx.fillStyle = "#f59e0b";
+  lastFramelineData.forEach((ms, idx) => {
+    if (ms > avgMs * 1.5) {
+      ctx.beginPath();
+      ctx.arc(idx * stepX, yFor(ms), 2.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  });
+}
+
+window.addEventListener("resize", () => drawFrameline(lastFramelineData));
+
+async function fetchInitialStats() {
+  try {
+    const res = await fetch("/api/stats");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.live) {
+      updateTelemetry(data.live);
+    }
+  } catch (err) {
+    console.error(err);
+  }
+}
+
 initConfig();
+fetchInitialStats();
 connectWS();
 window.addEventListener("load", attachMjpegStream);

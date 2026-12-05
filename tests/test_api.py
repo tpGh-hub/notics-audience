@@ -573,3 +573,137 @@ def test_pipeline_start_warms_up_demographics_in_background(tmp_path):
     pipe.start()
     assert warmed.wait(timeout=2.0) is True
     pipe.stop()
+
+
+def test_telemetry_reports_avg_fps_1pct_low_and_frameline_history(tmp_path, monkeypatch):
+    import numpy as np
+    import src.pipeline.runner as runner_mod
+    from src.pipeline.runner import AnalyticsPipeline
+
+    class FakeSrc:
+        def read(self):
+            return np.full((120, 160, 3), 100, dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    # Deterministic perf_counter sequence: 9 fast frames (20 ms = 50 FPS) + 1 slow spike (200 ms = 5 FPS)
+    # _process_frame calls perf_counter() once at end (t_start comes from step_once)
+    durations = [0.02] * 9 + [0.20]
+    clock = {"t": 100.0}
+
+    class FakePerf:
+        def __init__(self):
+            self.step = 0
+            self.in_frame = False
+
+        def __call__(self):
+            if not self.in_frame:
+                self.in_frame = True
+                return clock["t"]
+            self.in_frame = False
+            dt = durations[self.step]
+            self.step += 1
+            clock["t"] += dt
+            return clock["t"]
+
+    monkeypatch.setattr(runner_mod.time, "perf_counter", FakePerf())
+
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "fps_stats.db")
+    pipe = AnalyticsPipeline(
+        cfg,
+        source_factory=lambda s, d: FakeSrc(),
+        tracker=StubTracker(),
+        demographics=StubDemo(),
+    )
+
+    for _ in range(10):
+        t = pipe.step_once()
+
+    assert len(t.frame_times_ms) == 10
+    assert t.frame_time_ms == 200.0
+    assert t.fps == 5.0
+    # Harmonic mean over 10 frames: 10 / (9 * 0.02 + 0.20) = 10 / 0.38 = 26.3 FPS
+    assert t.avg_fps == 26.3
+    # Slowest 1% of 10 frames = ceil(0.1) = 1 frame (200 ms) -> 5.0 FPS
+    assert t.low_1_pct_fps == 5.0
+
+    paused = pipe.pause_source()
+    assert paused.avg_fps == 0.0
+    assert paused.low_1_pct_fps == 0.0
+    assert paused.frame_times_ms == []
+    pipe.stop()
+
+
+def test_dashboard_includes_frameline_chart_and_fps_stats(tmp_path):
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "ui_fps.db")
+    client = TestClient(create_app(cfg=cfg, start_pipeline=False))
+
+    html = client.get("/").text
+    assert 'id="frameline-canvas"' in html
+    assert 'id="perf-avg-fps"' in html
+    assert 'id="perf-low-fps"' in html
+
+    i18n = client.get("/static/i18n.js").text
+    assert "1% Low" in i18n
+    assert "perf.title" in i18n
+    assert "/static/app.js?v=" in html
+    assert "/static/styles.css?v=" in html
+    assert "/static/i18n.js?v=" in html
+    assert 'id="stream-hud"' in html
+
+
+def test_ws_telemetry_pushes_immediately_on_new_frame(tmp_path):
+    import numpy as np
+    from src.pipeline.runner import AnalyticsPipeline
+
+    class FakeSrc:
+        def read(self):
+            return np.full((120, 160, 3), 100, dtype=np.uint8)
+
+        def release(self):
+            pass
+
+    class StubTracker:
+        def update(self, frame):
+            return []
+
+    class StubDemo:
+        def process(self, frame, tracks, frame_idx):
+            return {}
+
+        def purge_ids(self, ids):
+            pass
+
+    cfg = AppConfig()
+    cfg.storage.db_path = str(tmp_path / "ws_rt.db")
+    pipe = AnalyticsPipeline(
+        cfg,
+        source_factory=lambda s, d: FakeSrc(),
+        tracker=StubTracker(),
+        demographics=StubDemo(),
+    )
+    client = TestClient(create_app(cfg=cfg, pipeline=pipe, start_pipeline=False))
+
+    with client.websocket_connect("/ws/telemetry") as ws:
+        initial = ws.receive_json()
+        assert initial["status"] == "idle"
+        pipe.step_once()
+        updated = ws.receive_json()
+        assert updated["status"] == "running"
+        assert len(updated["frame_times_ms"]) == 1
+        assert updated["avg_fps"] > 0
+    pipe.stop()

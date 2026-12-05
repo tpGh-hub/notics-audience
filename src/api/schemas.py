@@ -29,6 +29,10 @@ class TelemetryPayload(BaseModel):
     timestamp_iso: str
     status: str = "running"
     fps: float = 0.0
+    avg_fps: float = 0.0
+    low_1_pct_fps: float = 0.0
+    frame_time_ms: float = 0.0
+    frame_times_ms: list[float] = Field(default_factory=list)
     luminance: float = 0.0
     is_low_light: bool = False
     enhancer_mode_used: str = "passthrough"

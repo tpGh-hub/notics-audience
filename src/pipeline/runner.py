@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import Counter, deque
@@ -126,6 +127,7 @@ class AnalyticsPipeline:
         self._last_flushed_visitors = 0
         self._low_light_samples: list[int] = []
         self._ad_history: deque[AdSwitchEventSchema] = deque(maxlen=20)
+        self._frame_times_ms: deque[float] = deque(maxlen=200)
         self._latest_jpeg: bytes | None = None
         self._jpeg_seq = 0
 
@@ -338,10 +340,13 @@ class AnalyticsPipeline:
 
         elapsed = max(1e-4, time.perf_counter() - t_start)
         fps = round(1.0 / elapsed, 1)
+        frame_time_ms = round(elapsed * 1000.0, 1)
 
         with self._lock:
             self._frame_idx += 1
             self._low_light_samples.append(1 if is_low_light else 0)
+            self._frame_times_ms.append(frame_time_ms)
+            avg_fps, low_1_pct_fps, frameline = self._fps_metrics(self._frame_times_ms)
             if decision.switched:
                 self._ad_history.appendleft(
                     AdSwitchEventSchema(
@@ -362,6 +367,10 @@ class AnalyticsPipeline:
                 timestamp_iso=now_iso,
                 status="video_paused" if self._playback_paused else "running",
                 fps=0.0 if self._playback_paused else fps,
+                avg_fps=avg_fps,
+                low_1_pct_fps=low_1_pct_fps,
+                frame_time_ms=0.0 if self._playback_paused else frame_time_ms,
+                frame_times_ms=frameline,
                 luminance=lum,
                 is_low_light=is_low_light,
                 enhancer_mode_used=enh_mode_used,
@@ -494,6 +503,20 @@ class AnalyticsPipeline:
             )
 
     @staticmethod
+    def _fps_metrics(times_ms: deque[float]) -> tuple[float, float, list[float]]:
+        """Compute harmonic mean Avg FPS, 1% Low FPS (mean FPS of slowest 1% frames), and recent frametimes."""
+        if not times_ms:
+            return 0.0, 0.0, []
+        vals = list(times_ms)
+        total_ms = sum(vals)
+        avg_fps = round((1000.0 * len(vals)) / total_ms, 1) if total_ms > 0 else 0.0
+        k = max(1, math.ceil(len(vals) * 0.01))
+        slowest = sorted(vals, reverse=True)[:k]
+        avg_slow_ms = sum(slowest) / k
+        low_1_pct = round(1000.0 / avg_slow_ms, 1) if avg_slow_ms > 0 else 0.0
+        return avg_fps, low_1_pct, vals[-60:]
+
+    @staticmethod
     def _make_paused_jpeg() -> bytes | None:
         canvas = np.full((360, 640, 3), 18, dtype=np.uint8)
         cv2.putText(
@@ -533,6 +556,7 @@ class AnalyticsPipeline:
         with self._lock:
             self._paused = True
             self._playback_paused = False
+            self._frame_times_ms.clear()
             self._latest_jpeg = paused_jpeg
             if paused_jpeg is not None:
                 self._jpeg_seq += 1
@@ -542,6 +566,10 @@ class AnalyticsPipeline:
                     "status": "paused",
                     "active_count": 0,
                     "fps": 0.0,
+                    "avg_fps": 0.0,
+                    "low_1_pct_fps": 0.0,
+                    "frame_time_ms": 0.0,
+                    "frame_times_ms": [],
                     "is_video_file": False,
                     "video_paused": False,
                     "video_position_sec": 0.0,
@@ -647,6 +675,7 @@ class AnalyticsPipeline:
                 self._playback_paused = False
             if new_source is not None:
                 self._reset_tracking_state_locked()
+                self._frame_times_ms.clear()
                 self._latest_jpeg = None
             if patch.source is not None:
                 self.cfg.input.source = patch.source

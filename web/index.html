@@ -56,6 +56,12 @@
 
           <div class="stream-frame" id="stream-frame">
             <img id="mjpeg-stream" alt="Live Privacy Preview" />
+            <div class="stream-hud" id="stream-hud">
+              <span>FPS <strong id="hud-fps">--</strong></span>
+              <span>AVG <strong id="hud-avg-fps">--</strong></span>
+              <span>1%L <strong id="hud-low-fps">--</strong></span>
+              <span id="hud-ms">-- ms</span>
+            </div>
           </div>
 
           <div id="video-player-bar" class="video-player-bar hidden">
@@ -154,6 +160,26 @@
             </div>
             <p class="ad-reason" id="dash-ad-reason">Awaiting frames...</p>
             <ul id="ad-history" class="history-list"></ul>
+          </div>
+
+          <div class="panel perf-panel">
+            <div class="panel-header">
+              <h2 data-i18n="perf.title">Performance &amp; Frameline</h2>
+              <div class="perf-stats">
+                <span class="perf-chip"><span data-i18n="perf.cur">Now</span> <strong id="perf-cur-fps">--</strong></span>
+                <span class="perf-chip"><span data-i18n="perf.avg">Avg</span> <strong id="perf-avg-fps">--</strong></span>
+                <span class="perf-chip perf-low" id="perf-low-chip" title="Average FPS of the slowest 1% frames"><span data-i18n="perf.low1">1% Low</span> <strong id="perf-low-fps">--</strong></span>
+                <span class="perf-chip"><strong id="perf-frame-ms">-- ms</strong></span>
+              </div>
+            </div>
+            <div class="frameline-wrap">
+              <canvas id="frameline-canvas" height="76"></canvas>
+              <div class="frameline-axis">
+                <span id="frameline-max">max -- ms</span>
+                <span data-i18n="perf.hint">Frametime (ms) · lower &amp; flatter = smoother</span>
+                <span id="frameline-min">min -- ms</span>
+              </div>
+            </div>
           </div>
         </div>
       </div>
