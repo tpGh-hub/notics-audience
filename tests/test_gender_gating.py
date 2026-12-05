@@ -201,3 +201,53 @@ def test_larger_clear_face_reprioritizes_track_after_weak_face_without_spam():
     assert len(calls) == 2
     assert calls[1] == (36, 36)
     assert res[1].gender == "female"
+
+
+def test_unsettled_tracks_needing_gender_votes_jump_ahead_of_settled_tracks():
+    from src.pipeline.demographics import _IdVoteState
+
+    class RecordingBackend:
+        def __init__(self):
+            self.batches = []
+
+        def predict_batch_conf(self, faces, bodies):
+            self.batches.append(len(bodies))
+            return [(28.0, "female", 0.95)] * len(bodies)
+
+    backend = RecordingBackend()
+    est = DemographicEstimator(
+        infer_interval_frames=10,
+        max_samples_per_id=2,
+        min_crop_px=20,
+        max_infer_per_frame=1,
+        gender_min_confidence=0.6,
+        min_gender_samples=2,
+        backend=backend,
+    )
+    # Track 1 is already settled (2 confident votes == max_samples_per_id); Track 2 still needs its 2nd gender vote
+    st1 = _IdVoteState(
+        samples=[(28.0, "female", 3.0, 0.95, True), (28.0, "female", 3.0, 0.95, True)],
+        last_infer_frame=0,
+        had_face_sample=True,
+        had_confident_face=True,
+        best_face_px=40,
+    )
+    st2 = _IdVoteState(
+        samples=[(28.0, "female", 3.0, 0.95, True)],
+        last_infer_frame=2,  # newer than Track 1, so naive staleness ordering would pick Track 1 first!
+        had_face_sample=True,
+        had_confident_face=True,
+        best_face_px=40,
+    )
+    est._states[1] = st1
+    est._states[2] = st2
+
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    p1 = TrackedPerson(1, (10, 10, 90, 180), 0.9, (30, 20, 70, 60), 0.9)
+    p2 = TrackedPerson(2, (110, 10, 190, 180), 0.9, (130, 20, 170, 60), 0.9)
+
+    res = est.process(frame, [p1, p2], frame_idx=20)
+    # Single slot must serve Track 2 first so Track 2 reaches min_gender_samples=2 immediately
+    assert res[2].gender == "female"
+    assert len(est._states[2].samples) == 2
+    assert est._states[1].last_infer_frame == 0

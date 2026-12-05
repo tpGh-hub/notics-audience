@@ -90,6 +90,21 @@ class _IdVoteState:
     best_face_px: int = 0
 
 
+def _letterbox_bgr(im: np.ndarray, size: int) -> np.ndarray:
+    """Resize preserving aspect ratio and pad with zeros to (size, size), matching MiVOLOImageProcessor."""
+    h, w = im.shape[:2]
+    if h == size and w == size:
+        return im
+    r = min(size / h, size / w)
+    nw, nh = int(round(w * r)), int(round(h * r))
+    dw, dh = (size - nw) * 0.5, (size - nh) * 0.5
+    if (w, h) != (nw, nh):
+        im = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
+    left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
+    return cv2.copyMakeBorder(im, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+
+
 class DemographicBackend(Protocol):
     def predict_batch(
         self,
@@ -135,15 +150,44 @@ class MiVOLOBackend:
             self.device = torch.device(device)
         dtype = torch.float16 if self.device.type == "cuda" else torch.float32
 
-        self.config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
-        self.processor = AutoImageProcessor.from_pretrained(model_id, trust_remote_code=True)
-        self.model = AutoModelForImageClassification.from_pretrained(
-            model_id,
+        def _load_local_first(loader, **kw):
+            try:
+                return loader.from_pretrained(model_id, local_files_only=True, **kw)
+            except OSError:
+                return loader.from_pretrained(model_id, **kw)
+
+        self.config = _load_local_first(AutoConfig, trust_remote_code=True)
+        self.processor = _load_local_first(AutoImageProcessor, trust_remote_code=True)
+        self.model = _load_local_first(
+            AutoModelForImageClassification,
             trust_remote_code=True,
-            torch_dtype=dtype,
+            dtype=dtype,
         ).to(self.device)
+        if self.device.type == "cuda":
+            self.model = self.model.to(memory_format=torch.channels_last)
         self.model.eval()
         self.dtype = dtype
+        self._input_size = int(getattr(self.processor, "input_size", 384))
+        mean = getattr(self.processor, "mean", [0.485, 0.456, 0.406])
+        std = getattr(self.processor, "std", [0.229, 0.224, 0.225])
+        self._mean_t = torch.tensor(mean, device=self.device, dtype=dtype).view(1, 3, 1, 1)
+        self._std_t = torch.tensor(std, device=self.device, dtype=dtype).view(1, 3, 1, 1)
+        self._fast_prep = True
+
+    def _prepare_batch_fast(self, crops: list[np.ndarray | None]) -> torch.Tensor:
+        """Letterbox in uint8 and fuse BGR->RGB + normalize directly on target device (None stays zero)."""
+        sz = self._input_size
+        out = torch.zeros((len(crops), 3, sz, sz), device=self.device, dtype=self.dtype)
+        valid_idx = [i for i, img in enumerate(crops) if img is not None]
+        if valid_idx:
+            arr = np.stack([_letterbox_bgr(crops[i], sz) for i in valid_idx])
+            t = torch.from_numpy(arr).to(self.device)
+            t = t[:, :, :, [2, 1, 0]].permute(0, 3, 1, 2).to(dtype=self.dtype).div_(255.0)
+            t = t.sub_(self._mean_t).div_(self._std_t)
+            out[valid_idx] = t
+        if self.device.type == "cuda":
+            out = out.contiguous(memory_format=torch.channels_last)
+        return out
 
     def predict_batch(
         self,
@@ -162,15 +206,19 @@ class MiVOLOBackend:
         if not body_crops:
             return []
 
-        blank = np.zeros((64, 64, 3), dtype=np.uint8)
-        bgr_bodies = list(body_crops)
-        bgr_faces = [f if f is not None else blank for f in face_crops]
+        if getattr(self, "_fast_prep", False):
+            body_px = self._prepare_batch_fast(body_crops)
+            face_px = self._prepare_batch_fast(face_crops)
+        else:
+            blank = np.zeros((64, 64, 3), dtype=np.uint8)
+            bgr_bodies = list(body_crops)
+            bgr_faces = [f if f is not None else blank for f in face_crops]
 
-        body_px = self.processor(images=bgr_bodies)["pixel_values"].to(self.device, dtype=self.dtype)
-        face_px = self.processor(images=bgr_faces)["pixel_values"].to(self.device, dtype=self.dtype)
-        for idx, f in enumerate(face_crops):
-            if f is None:
-                face_px[idx].zero_()
+            body_px = self.processor(images=bgr_bodies)["pixel_values"].to(self.device, dtype=self.dtype)
+            face_px = self.processor(images=bgr_faces)["pixel_values"].to(self.device, dtype=self.dtype)
+            for idx, f in enumerate(face_crops):
+                if f is None:
+                    face_px[idx].zero_()
 
         outputs = self.model(faces_input=face_px, body_input=body_px)
         ages = outputs.age_output.detach().float().cpu().view(-1).tolist()
@@ -298,9 +346,11 @@ class DemographicEstimator:
             return self._backend
 
     def warmup(self) -> None:
-        """Pre-load the demographic backend so the first live batch does not stall."""
+        """Pre-load the demographic backend and warm CUDA kernels so the first live batch does not stall."""
         try:
-            self._get_backend()
+            backend = self._get_backend()
+            if isinstance(backend, MiVOLOBackend) and backend.device.type == "cuda":
+                backend.predict_batch_conf([None], [np.zeros((64, 64, 3), dtype=np.uint8)])
         except Exception as exc:
             with self._lock:
                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -446,6 +496,7 @@ class DemographicEstimator:
                 else 0
             )
             due_initial = len(st.samples) == 0
+            need_votes = sum(self._is_vote(s) for s in st.samples) < self._votes_needed()
             due_interval = (frame_idx - st.last_infer_frame) >= self.infer_interval_frames
             # Only a face we can actually crop jumps the queue: an uncroppable (tiny/clipped) one would stay "new" forever.
             due_new_face = croppable_face is not None and not st.had_face_sample
@@ -460,7 +511,7 @@ class DemographicEstimator:
             due_face_jump = due_new_face or due_better_face
             if not (due_initial or due_interval or due_face_jump):
                 continue
-            rank = 0 if due_initial else (1 if due_face_jump else 2)
+            rank = 0 if due_initial else (1 if due_face_jump else (2 if need_votes else 3))
             due.append(((rank, st.last_infer_frame), crop_person, st, due_face_jump, face_min_native))
         due.sort(key=lambda d: d[0])
 

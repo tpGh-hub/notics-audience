@@ -296,3 +296,34 @@ def test_skips_low_confidence_body_only_tracks_when_min_body_conf_set():
     assert 1 not in res
     assert 2 in res and 3 in res
     assert seen_ids == [2]
+
+
+def test_fast_tensor_prep_matches_mivolo_processor_and_zeros_missing():
+    import torch
+    from mivolo.data.misc import prepare_classification_images
+    from src.pipeline.demographics import MiVOLOBackend
+
+    rng = np.random.default_rng(7)
+    tall_body = rng.integers(0, 255, (180, 75, 3), dtype=np.uint8)
+    wide_face = rng.integers(0, 255, (40, 70, 3), dtype=np.uint8)
+    crops = [wide_face, None, tall_body]
+
+    ref = prepare_classification_images(
+        crops,
+        target_size=384,
+        mean=[0.485, 0.456, 0.406],
+        std=[0.229, 0.224, 0.225],
+    )
+    ref[1].zero_()
+
+    backend = MiVOLOBackend.__new__(MiVOLOBackend)
+    backend.device = torch.device("cpu")
+    backend.dtype = torch.float32
+    backend._input_size = 384
+    backend._mean_t = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1)
+    backend._std_t = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1)
+
+    fast = backend._prepare_batch_fast(crops)
+    assert fast.shape == ref.shape == (3, 3, 384, 384)
+    assert torch.allclose(fast, ref, atol=1e-5)
+    assert float(fast[1].abs().max()) == 0.0

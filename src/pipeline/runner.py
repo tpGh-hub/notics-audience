@@ -706,18 +706,22 @@ class AnalyticsPipeline:
     def _warmup_models(self) -> None:
         if self._stop_event.is_set():
             return
-        try:
-            self._get_tracker()
-        except Exception:
-            pass
-        if self._stop_event.is_set():
-            return
+
+        def _warm_tracker() -> None:
+            try:
+                self._get_tracker()
+            except Exception:
+                pass
+
+        t_trk = threading.Thread(target=_warm_tracker, name="tracker-warmup", daemon=True)
+        t_trk.start()
         try:
             demo = self._get_demographics()
             if hasattr(demo, "warmup"):
                 demo.warmup()
         except Exception:
             pass
+        t_trk.join(timeout=1.0)
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
