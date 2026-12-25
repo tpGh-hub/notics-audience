@@ -240,3 +240,13 @@ def test_restricted_ad_suppressed_when_a_viewer_has_no_usable_age():
         demos = {1: adult} if other is None else {1: adult, 2: other}
         d = engine.decide(EngagementSummary(2, 2, 3.0, 1.0, 0, 0, tracks), demos, now_ts=10.0)
         assert d.ad.min_audience_age is None
+
+
+def test_totals_average_only_periods_with_an_audience(tmp_path):
+    db = AnalyticsDB(tmp_path / "avg.db")
+    assert db.get_totals()["avg_dwell_sec"] == 0.0
+    for active in (1, 0, 0, 0):
+        db.insert_rollup(RollupRecord("t", active, active, 20.0 * active, 1.0 * active, {}, {}, "ad", 0.0))
+    totals = db.get_totals()
+    assert (totals["avg_dwell_sec"], totals["avg_attention_rate"]) == (20.0, 1.0)
+    assert (totals["total_visitors_logged"], totals["rollup_count"]) == (1, 4)

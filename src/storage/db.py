@@ -113,8 +113,8 @@ class AnalyticsDB:
             row = conn.execute(
                 """
                 SELECT COALESCE(SUM(unique_visitors_delta), 0),
-                       COALESCE(AVG(avg_dwell_sec), 0.0),
-                       COALESCE(AVG(attention_rate), 0.0),
+                       COALESCE(AVG(CASE WHEN active_count > 0 THEN avg_dwell_sec END), 0.0),
+                       COALESCE(AVG(CASE WHEN active_count > 0 THEN attention_rate END), 0.0),
                        COUNT(*)
                 FROM rollups
                 """

@@ -349,7 +349,7 @@ def test_pipeline_resets_tracker_on_source_switch_seek_and_loop(tmp_path):
     v2 = tmp_path / "v2.mp4"
     for p in (v1, v2):
         w = cv2.VideoWriter(str(p), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 120))
-        for _ in range(3):
+        for _ in range(8):  # 0.8 s: long enough for the person to count as a visitor
             w.write(np.full((120, 160, 3), 90, dtype=np.uint8))
         w.release()
 
@@ -384,16 +384,16 @@ def test_pipeline_resets_tracker_on_source_switch_seek_and_loop(tmp_path):
     demo = CountingDemo()
     pipe = AnalyticsPipeline(cfg, tracker=tracker, demographics=demo)
 
-    # Read all 3 frames of v1, then loop on frame 4
-    for _ in range(3):
+    # Read all 8 frames of v1, then loop on frame 9
+    for _ in range(8):
         t = pipe.step_once()
-        assert t.unique_visitors_total == 1
+    assert t.unique_visitors_total == 1
     assert tracker.resets == 0
 
     t_loop = pipe.step_once()
     assert tracker.resets == 1
     assert demo.resets == 1
-    assert t_loop.unique_visitors_total == 1
+    assert t_loop.unique_visitors_total == 0  # counting restarts with the loop
     # Completed loop's visitor count was flushed to DB before resetting
     assert pipe.db.get_totals()["total_visitors_logged"] == 1
 

@@ -7,6 +7,12 @@ from dataclasses import dataclass
 
 from src.pipeline.detector_tracker import Box, TrackedPerson
 
+# A track counts as a visitor only after this much on-screen time: a body box missed for one frame spawns a short-lived
+# face-rescue id for someone who is already counted.
+MIN_VISIT_SEC = 0.5
+# Half-width of the dead band around the counting line (share of frame height), so box jitter is not a crossing.
+LINE_MARGIN_NORM = 0.02
+
 
 @dataclass(slots=True)
 class TrackEngagement:
@@ -38,7 +44,9 @@ class _InternalState:
     attention: bool
     attention_sec: float
     in_roi: bool
-    last_center_y: float
+    below_line: bool
+    visible_sec: float
+    counted: bool
 
 
 class EngagementTracker:
@@ -59,8 +67,9 @@ class EngagementTracker:
         self.min_face_attention_px = min_face_attention_px
 
         self._states: dict[int, _InternalState] = {}
+        self._last_update_ts: float | None = None
         self._expired: list[int] = []
-        # IDs expired by TTL; ByteTrack may revive them later and they must not be counted as new visitors.
+        # Counted IDs expired by TTL; ByteTrack may revive them later and they must not be counted as new visitors.
         self._recently_expired: OrderedDict[int, None] = OrderedDict()
         self._unique_visitors_total = 0
         self._in_count = 0
@@ -97,10 +106,9 @@ class EngagementTracker:
             center_y = (p.body_box[1] + p.body_box[3]) * 0.5
 
             if p.track_id not in self._states:
-                if p.track_id in self._recently_expired:
+                revived = p.track_id in self._recently_expired
+                if revived:
                     del self._recently_expired[p.track_id]
-                else:
-                    self._unique_visitors_total += 1
                 self._states[p.track_id] = _InternalState(
                     first_seen_ts=now_ts,
                     last_seen_ts=now_ts,
@@ -108,7 +116,9 @@ class EngagementTracker:
                     attention=attention,
                     attention_sec=0.0,
                     in_roi=in_roi,
-                    last_center_y=center_y,
+                    below_line=line_y is not None and center_y >= line_y,
+                    visible_sec=0.0,
+                    counted=revived,
                 )
             else:
                 st = self._states[p.track_id]
@@ -117,15 +127,24 @@ class EngagementTracker:
                     st.roi_dwell_sec += dt
                     if attention:
                         st.attention_sec += dt
+                if st.last_seen_ts == self._last_update_ts:  # seen in the previous update too, so dt was on screen
+                    st.visible_sec += dt
+                if not st.counted and st.visible_sec >= MIN_VISIT_SEC:
+                    st.counted = True
+                    self._unique_visitors_total += 1
                 if line_y is not None:
-                    if st.last_center_y < line_y <= center_y:
+                    margin = LINE_MARGIN_NORM * height
+                    if not st.below_line and center_y > line_y + margin:
+                        st.below_line = True
                         self._in_count += 1
-                    elif st.last_center_y > line_y >= center_y:
+                    elif st.below_line and center_y < line_y - margin:
+                        st.below_line = False
                         self._out_count += 1
                 st.last_seen_ts = now_ts
                 st.attention = attention
                 st.in_roi = in_roi
-                st.last_center_y = center_y
+
+        self._last_update_ts = now_ts
 
         to_delete = [
             tid
@@ -133,11 +152,11 @@ class EngagementTracker:
             if tid not in seen_now and (now_ts - st.last_seen_ts) > self.lost_ttl_sec
         ]
         for tid in to_delete:
-            del self._states[tid]
             self._expired.append(tid)
-            self._recently_expired[tid] = None
-            if len(self._recently_expired) > 2048:
-                self._recently_expired.popitem(last=False)
+            if self._states.pop(tid).counted:
+                self._recently_expired[tid] = None
+                if len(self._recently_expired) > 2048:
+                    self._recently_expired.popitem(last=False)
 
         active_tracks: dict[int, TrackEngagement] = {}
         for tid in seen_now:
@@ -185,6 +204,7 @@ class EngagementTracker:
         self._states.clear()
         self._expired.clear()
         self._recently_expired.clear()
+        self._last_update_ts = None
         self._unique_visitors_total = 0
         self._in_count = 0
         self._out_count = 0

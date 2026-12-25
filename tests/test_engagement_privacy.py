@@ -1,5 +1,5 @@
 import numpy as np
-from src.pipeline.detector_tracker import TrackedPerson
+from src.pipeline.detector_tracker import TrackedPerson, _FaceRescueTracker, pair_faces_to_persons
 from src.pipeline.engagement import EngagementTracker
 from src.pipeline.privacy import PrivacyGuard
 
@@ -62,12 +62,42 @@ def test_revived_track_id_after_ttl_is_not_counted_twice():
     p5 = TrackedPerson(5, (20, 20, 100, 200), 0.9, None, None)
     p6 = TrackedPerson(6, (120, 20, 200, 200), 0.9, None, None)
     tracker.update([p5], frame_shape=(240, 320), now_ts=0.0)
+    tracker.update([p5], frame_shape=(240, 320), now_ts=0.5)
     tracker.update([], frame_shape=(240, 320), now_ts=4.0)
     assert 5 in tracker.pop_expired_ids()
     s = tracker.update([p5], frame_shape=(240, 320), now_ts=5.0)
     assert s.unique_visitors_total == 1
-    s = tracker.update([p5, p6], frame_shape=(240, 320), now_ts=5.5)
+    tracker.update([p5, p6], frame_shape=(240, 320), now_ts=5.5)
+    s = tracker.update([p5, p6], frame_shape=(240, 320), now_ts=6.0)
     assert s.unique_visitors_total == 2
     tracker.reset()
-    s = tracker.update([p5], frame_shape=(240, 320), now_ts=6.0)
+    tracker.update([p5], frame_shape=(240, 320), now_ts=6.5)
+    s = tracker.update([p5], frame_shape=(240, 320), now_ts=7.0)
     assert s.unique_visitors_total == 1
+
+
+def test_one_person_is_counted_once_when_the_body_box_drops_out_for_single_frames():
+    tracker = EngagementTracker()
+    rescue = _FaceRescueTracker()
+    face = ((40, 20, 60, 40), 0.9)
+    body = {"track_id": 7, "body_box": (20, 10, 80, 95), "body_conf": 0.9}
+    for i in range(100):
+        persons = [] if i in (20, 45, 70) else [body]
+        tracks = pair_faces_to_persons(persons, [face], frame_shape=(100, 100), rescue_tracker=rescue)
+        s = tracker.update(tracks, frame_shape=(100, 100), now_ts=i / 25)
+    assert s.unique_visitors_total == 1
+
+
+def test_standing_on_the_line_is_not_a_crossing_but_walking_back_is():
+    tracker = EngagementTracker(line_y_norm=0.5)
+
+    def at(cy, ts):
+        return tracker.update([TrackedPerson(1, (40, cy - 30, 80, cy + 30), 0.9, None, None)], (200, 200), now_ts=ts)
+
+    for i in range(100):
+        s = at(104 if i % 2 else 96, i / 25)  # exactly the 2% dead band
+    assert (s.in_count, s.out_count) == (0, 0)
+    s = at(130, 5.0)
+    assert (s.in_count, s.out_count) == (1, 0)
+    s = at(70, 6.0)
+    assert (s.in_count, s.out_count) == (1, 1)

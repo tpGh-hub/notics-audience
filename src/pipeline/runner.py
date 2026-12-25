@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -31,6 +32,9 @@ from src.pipeline.ingestion import FrameSource, FrameSourceError
 from src.pipeline.privacy import PrivacyGuard
 from src.pipeline.quality import HealthMonitor, assess_frame
 from src.storage.db import AnalyticsDB, RollupRecord
+
+
+logger = logging.getLogger(__name__)
 
 
 def _ad_to_schema(ad: AdItem) -> AdItemSchema:
@@ -113,6 +117,9 @@ class AnalyticsPipeline:
             minor_safety_margin_years=cfg.ads.minor_safety_margin_years,
         )
 
+        # Held for a whole frame (read + analysis) and by seek / source switch, so an old frame never lands in reset state.
+        # Taken before _source_lock and _lock. pause_source() must not wait for it: a frame can be stuck loading a model.
+        self._process_lock = threading.Lock()
         self._lock = threading.Lock()
         self._source_lock = threading.Lock()
         self._init_lock = threading.Lock()
@@ -123,6 +130,8 @@ class AnalyticsPipeline:
         self._playback_paused = False
         self._playback_speed = 1.0
         self._frame_idx = 0
+        self._clock = time.monotonic()  # audience time in seconds, see _tick()
+        self._last_tick: float | None = None
         self._last_flush_ts = time.monotonic()
         self._last_flushed_visitors = 0
         self._low_light_samples: list[int] = []
@@ -202,6 +211,8 @@ class AnalyticsPipeline:
     def _read_next_frame(self) -> tuple[np.ndarray | None, tuple[bool, float, float, float], bool]:
         with self._source_lock:
             if self._source is None:
+                if self._paused:  # stopped while this frame was waiting for the lock: do not reopen the camera
+                    return None, self._source_meta(), False
                 self._source = self._source_factory(
                     self.cfg.input.source,
                     self.cfg.input.demo_darken_factor,
@@ -218,6 +229,17 @@ class AnalyticsPipeline:
             if frame is None and not meta[0]:
                 self._release_source_locked()
             return frame, meta, looped
+
+    def _tick(self, is_file: bool, fps: float) -> float:
+        """Advance audience time: one frame of video for files (whatever the processing speed or pauses), else wall time."""
+        with self._lock:
+            now = time.monotonic()
+            if is_file:
+                self._clock += 1.0 / max(1.0, fps)
+            elif self._last_tick is not None:
+                self._clock += now - self._last_tick
+            self._last_tick = None if self._paused or is_file else now
+            return self._clock
 
     @staticmethod
     def format_track_label(
@@ -267,9 +289,9 @@ class AnalyticsPipeline:
         meta: tuple[bool, float, float, float],
         t_start: float,
     ) -> TelemetryPayload:
-        now_ts = time.monotonic()
         now_iso = datetime.now(timezone.utc).isoformat()
-        is_video_file, pos_sec, dur_sec, _ = meta
+        is_video_file, pos_sec, dur_sec, src_fps = meta
+        now_ts = self._tick(is_video_file, src_fps)
         orig_frame = raw_frame
         max_side = self.cfg.input.max_side
         big = max(raw_frame.shape[:2])
@@ -343,6 +365,8 @@ class AnalyticsPipeline:
         frame_time_ms = round(elapsed * 1000.0, 1)
 
         with self._lock:
+            if self._paused:  # stopped while this frame was being analysed: keep the "paused" status and image
+                return self._latest_telemetry
             self._frame_idx += 1
             self._low_light_samples.append(1 if is_low_light else 0)
             self._frame_times_ms.append(frame_time_ms)
@@ -405,6 +429,10 @@ class AnalyticsPipeline:
         return telemetry_out
 
     def step_once(self) -> TelemetryPayload:
+        with self._process_lock:
+            return self._step()
+
+    def _step(self) -> TelemetryPayload:
         with self._lock:
             if self._paused or self._playback_paused:
                 return self._latest_telemetry
@@ -416,6 +444,8 @@ class AnalyticsPipeline:
             raw_frame, meta, looped = self._read_next_frame()
         except FrameSourceError as exc:
             with self._lock:
+                if self._paused:
+                    return self._latest_telemetry
                 self._latest_telemetry = self._latest_telemetry.model_copy(
                     update={
                         "timestamp_iso": now_iso,
@@ -429,6 +459,8 @@ class AnalyticsPipeline:
         if raw_frame is None:
             is_file, pos_sec, dur_sec, _ = meta
             with self._lock:
+                if self._paused:
+                    return self._latest_telemetry
                 if is_file:
                     self._playback_paused = True
                 self._latest_telemetry = self._latest_telemetry.model_copy(
@@ -446,9 +478,7 @@ class AnalyticsPipeline:
                 return self._latest_telemetry
 
         if looped:
-            self.flush_rollup(force=True)
-            with self._lock:
-                self._reset_tracking_state_locked()
+            self._flush_and_reset()
 
         return self._process_frame(raw_frame, meta, t_start)
 
@@ -532,6 +562,15 @@ class AnalyticsPipeline:
         ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         return buf.tobytes() if ok else None
 
+    def _flush_and_reset(self) -> None:
+        """Save visitors counted since the last rollup, then forget every track. Call with _process_lock held."""
+        try:
+            self.flush_rollup(force=True)
+        except Exception:  # a failed DB write must not leave the old video's tracks in the new one
+            logger.exception("rollup flush before reset failed")
+        with self._lock:
+            self._reset_tracking_state_locked()
+
     def _reset_tracking_state_locked(self) -> None:
         self.engagement.reset()
         self._health.reset()
@@ -550,12 +589,12 @@ class AnalyticsPipeline:
 
     def pause_source(self) -> TelemetryPayload:
         """Stop capturing and release the active camera/video handle immediately."""
-        with self._source_lock:
-            self._release_source_locked()
         paused_jpeg = self._make_paused_jpeg()
+        # Flag first, release second: the loop checks _paused before opening a source, so it cannot reopen the camera.
         with self._lock:
             self._paused = True
             self._playback_paused = False
+            self._last_tick = None  # time spent stopped is not dwell time
             self._frame_times_ms.clear()
             self._latest_jpeg = paused_jpeg
             if paused_jpeg is not None:
@@ -576,7 +615,10 @@ class AnalyticsPipeline:
                     "video_duration_sec": 0.0,
                 }
             )
-            return self._latest_telemetry
+            telemetry = self._latest_telemetry
+        with self._source_lock:
+            self._release_source_locked()
+        return telemetry
 
     def control_video(self, req: VideoControlRequest) -> TelemetryPayload:
         """Handle YouTube-style playback controls (play/pause/seek/step/speed/loop) on active video."""
@@ -608,16 +650,16 @@ class AnalyticsPipeline:
                     else (True if action == "pause" else not self._playback_paused)
                 )
                 was_eos = self._latest_telemetry.status == "end_of_stream"
+            if not new_paused and was_eos:  # rewind before unpausing, or the loop reads the end of the file again
+                with self._process_lock:
+                    with self._source_lock:
+                        if self._source is not None and hasattr(self._source, "seek_sec"):
+                            self._source.seek_sec(0.0)
+                    self._flush_and_reset()
+            with self._lock:
                 self._playback_paused = new_paused
                 if not new_paused:
                     self._paused = False
-            if not new_paused and was_eos:
-                with self._source_lock:
-                    if self._source is not None and hasattr(self._source, "seek_sec"):
-                        self._source.seek_sec(0.0)
-                with self._lock:
-                    self._reset_tracking_state_locked()
-            with self._lock:
                 self._latest_telemetry = self._latest_telemetry.model_copy(
                     update={
                         "timestamp_iso": datetime.now(timezone.utc).isoformat(),
@@ -628,7 +670,12 @@ class AnalyticsPipeline:
                 )
                 return self._latest_telemetry
 
-        # Seek / step_back / step_forward: jump and immediately analyze the target frame
+        with self._process_lock:
+            return self._seek(req)
+
+    def _seek(self, req: VideoControlRequest) -> TelemetryPayload:
+        """seek / step_back / step_forward: jump and immediately analyze the target frame."""
+        action = req.action
         t_start = time.perf_counter()
         raw_frame = None
         meta = (False, 0.0, 0.0, self.cfg.input.target_fps)
@@ -648,8 +695,7 @@ class AnalyticsPipeline:
             with self._lock:
                 return self._latest_telemetry
 
-        with self._lock:
-            self._reset_tracking_state_locked()
+        self._flush_and_reset()
         return self._process_frame(raw_frame, meta, t_start)
 
     def update_config(self, patch: RuntimeConfigPatch) -> RuntimeConfigView:
@@ -662,7 +708,22 @@ class AnalyticsPipeline:
             )
             new_source = self._source_factory(patch.source, darken)
 
+        if patch.source is None:
+            return self._apply_patch(patch, None)
+        with self._process_lock:
+            return self._apply_patch(patch, new_source)
+
+    def _apply_patch(self, patch: RuntimeConfigPatch, new_source: FrameSource | None) -> RuntimeConfigView:
+        if new_source is not None:
+            self._flush_and_reset()
         with self._source_lock:
+            if patch.source is not None:
+                with self._lock:  # before the slow release below, so a Stop arriving during the switch still wins
+                    self._paused = False
+                    self._playback_paused = False
+                    if new_source is not None:
+                        self._frame_times_ms.clear()
+                        self._latest_jpeg = None
             if new_source is not None:
                 self._release_source_locked()
                 self._source = new_source
@@ -670,13 +731,6 @@ class AnalyticsPipeline:
                 self._source.demo_darken_factor = patch.demo_darken_factor
 
         with self._lock:
-            if patch.source is not None:
-                self._paused = False
-                self._playback_paused = False
-            if new_source is not None:
-                self._reset_tracking_state_locked()
-                self._frame_times_ms.clear()
-                self._latest_jpeg = None
             if patch.source is not None:
                 self.cfg.input.source = patch.source
             if patch.demo_darken_factor is not None:
@@ -700,6 +754,7 @@ class AnalyticsPipeline:
             while not self._stop_event.is_set():
                 t0 = time.perf_counter()
                 try:
+                    self._get_tracker()  # may download weights: do it before step_once() takes _process_lock
                     telemetry = self.step_once()
                 except Exception as exc:
                     with self._lock:
@@ -728,6 +783,8 @@ class AnalyticsPipeline:
                 sleep_for = interval - dt
                 if sleep_for > 0:
                     self._stop_event.wait(sleep_for)
+                else:
+                    time.sleep(0.001)  # let a waiting seek / source switch get _process_lock
         finally:
             with self._source_lock:
                 self._release_source_locked()

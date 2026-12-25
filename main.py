@@ -29,7 +29,8 @@ def main() -> None:
         cfg.input.source = int(args.source) if args.source.isdigit() else args.source
 
     app = create_app(cfg=cfg, start_pipeline=True)
-    uvicorn.run(app, host=args.host, port=args.port)
+    # The MJPEG stream never ends by itself: without a timeout Ctrl+C hangs while a browser tab is open.
+    uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=2)
 
 
 if __name__ == "__main__":
